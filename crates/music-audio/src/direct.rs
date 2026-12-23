@@ -135,7 +135,7 @@ impl Track {
         }))
     }
 
-    fn render(&self, output: &mut Output, closed: &AtomicBool) -> io::Result<()> {
+    fn render(&self, output: &mut Output, closed: &AtomicBool) -> io::Result<Option<Arc<Track>>> {
         let mut queue = self.queue.lock().unwrap();
         let q = &mut *queue;
         let rate = u64::from(self.spec.sample_rate);
@@ -145,7 +145,6 @@ impl Track {
             Output::Dsd(_) => (rate as usize / 800).max(1) * 8,
         };
         let silence = Data::silence(self.spec, period);
-        let mut submitted = 0u64;
         let mut resume = (q.frame != 0).then(|| self.clock.position());
         while !closed.load(Acquire) {
             if self.paused.load(Acquire) {
@@ -153,9 +152,11 @@ impl Track {
                 continue;
             }
             let previous = resume.take();
-            if let Some(time) = self.clock.pending_seek().or(previous) {
-                output.flush()?;
-                submitted = 0;
+            let range = self.clock.repeat.frames(self.spec.sample_rate);
+            let restart = range.filter(|&(_, end)| q.frame >= end).map(|(start, _)| start);
+            let seek = self.clock.pending_seek().or(previous);
+            if let Some(time) = seek.or(restart) {
+                if seek.is_some() { output.flush()?; }
                 let mut target = (time.as_secs_f64() * rate as f64).round() as u64;
                 if dsd { target &= !7; }
                 self.clock.seek_to.store(target, Relaxed);
@@ -174,8 +175,20 @@ impl Track {
                         continue;
                     }
                     Ok(next) if next.frames == 0 => {
-                        output.drain()?;
                         let _ = q.free.try_send(next);
+                        if self.clock.pending_seek().is_some() { continue; }
+                        if let Some((start, _)) = range {
+                            if q.frame > (start.as_secs_f64() * rate as f64).round() as u64 {
+                                self.clock.request_seek(start);
+                                continue;
+                            }
+                        }
+                        if self.clock.failure.get().is_none() {
+                            if let Some(track) = self.clock.next.direct() {
+                                return Ok(Some(track));
+                            }
+                        }
+                        output.drain()?;
                         if self.clock.pending_seek().is_some() { continue; }
                         self.finished.store(true, Release);
                         break;
@@ -187,13 +200,17 @@ impl Track {
                     }
                     Err(mpsc::TryRecvError::Empty) => {
                         self.clock.buffering.store(true, Relaxed);
-                        submitted += output.write(self.spec, &silence, 0, period)? as u64;
+                        output.write(self.spec, &silence, 0, period)?;
                         continue;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => return Err(io::Error::other("直通解码中断")),
                 }
             }
-            let count = period.min(q.current.frames - q.offset);
+            let mut count = period.min(q.current.frames - q.offset);
+            if let Some((_, end)) = range {
+                let end = if dsd { end.next_multiple_of(8) } else { end };
+                count = count.min(end.saturating_sub(q.frame) as usize);
+            }
             let n = if self.muted.load(Relaxed) {
                 output.write(self.spec, &silence, 0, count)?
             } else {
@@ -201,9 +218,8 @@ impl Track {
             };
             q.offset += n;
             q.frame += n as u64;
-            submitted += n as u64;
             let pending = match output {
-                Output::Pcm(device) => submitted.saturating_sub(device.played_frames()?),
+                Output::Pcm(device) => device.latency_frames()?,
                 Output::Dsd(device) => device.pending_bits(),
             };
             let heard = q.frame.saturating_sub(pending);
@@ -211,7 +227,7 @@ impl Track {
             self.clock.position.fetch_max(ns, Relaxed);
             self.clock.seek_from.store(self.clock.position.load(Relaxed), Relaxed);
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -304,8 +320,16 @@ impl Stream {
                 Err(error) => { let _ = ready.send(Err(error)); return; }
             };
             if ready.send(Ok(status)).is_err() { return; }
-            if let Err(error) = track.render(&mut output, &stop) {
-                let _ = track.clock.failure.set(format!("直通播放中断：{error}"));
+            let mut track = track;
+            loop {
+                match track.render(&mut output, &stop) {
+                    Ok(Some(next)) => track = next,
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = track.clock.failure.set(format!("直通播放中断：{error}"));
+                        break;
+                    }
+                }
             }
         })?;
         let name = if spec.format == SampleFormat::Dsd { "ASIO 原生 DSD" } else { "PCM Bit-perfect" };

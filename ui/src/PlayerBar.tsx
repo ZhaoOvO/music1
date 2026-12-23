@@ -6,14 +6,13 @@ import {
 import { DesktopLyricsButton } from "./Lyrics";
 import { outputLabel } from "./OutputSettings";
 import { api } from "./api";
-import { profile } from "./preferences";
 import { SOURCE_LABELS, standalone, type PlayerStatus, type Quality, type Track } from "./types";
 
 export const qualities: Record<Quality, string> = {
   standard: "标准", high: "高品质", lossless: "无损", hires: "Hi-Res",
 };
 const modes = { list: "列表循环", single: "单曲循环", shuffle: "随机播放" };
-const presets = {
+export const presets: Record<string, string> = {
   original: "原声", bass: "重低音", vocal: "人声", treble: "明亮", pop: "流行",
   rock: "摇滚", classical: "古典", jazz: "爵士", electronic: "电子",
 };
@@ -39,6 +38,9 @@ interface Props {
   lyricsOpen: boolean;
   queueOpen: boolean;
   setTimer: (seconds: number | null) => void;
+  preset: string;
+  setPreset: (value: string) => void;
+  loop: (range: [number, number] | null) => void;
   control: (action: string, value?: number) => void;
   changeQuality: (quality: Quality) => void;
   switchSource: (source: Track) => void;
@@ -49,7 +51,7 @@ interface Props {
   onError: (message: string) => void;
 }
 
-export function Progress({ player, control }: { player: Pick<PlayerStatus, "position_sec" | "duration_sec">; control: Props["control"] }) {
+export function Progress({ player, control }: { player: Pick<PlayerStatus, "position_sec" | "duration_sec" | "loop_range">; control: Props["control"] }) {
   const [drag, setDrag] = useState<number | null>(null);
   const time = drag ?? player.position_sec;
   const max = player.duration_sec || 1;
@@ -59,6 +61,8 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
   };
   return <div className="dock-progress-row tabular">
     <span>{fmtTime(time)}</span>
+    <div className="seek-track">
+      {player.loop_range && <span aria-hidden style={{left: `${player.loop_range[0] / max * 100}%`, right: `${100 - player.loop_range[1] / max * 100}%`}} />}
     <input className="qq-range" type="range" aria-label="播放进度" min={0} max={max} step={0.1} disabled={!player.duration_sec}
       value={Math.min(time, max)} style={{ "--filled": `${100 * Math.min(time / max, 1)}%` } as React.CSSProperties}
       aria-valuetext={`${fmtTime(time)} / ${fmtTime(player.duration_sec)}`}
@@ -76,13 +80,40 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
       }}
       onLostPointerCapture={() => setDrag(null)}
       onChange={e => { if (drag === null) control("seek", Number(e.target.value)); }} />
+    </div>
     <span>{fmtTime(player.duration_sec)}</span>
   </div>;
 }
 
- export function PlayerBar({ player, pending, quality, liked, lyricsOpen, queueOpen, setTimer, control, changeQuality, switchSource, toggleLike, toggleLyrics, toggleQueue, songMenu, onError }: Props) {
+function RepeatRange({ player, loop, onError }: Pick<Props, "player" | "loop" | "onError">) {
+  const [start, setStart] = useState<number>();
+  const range = player.loop_range;
+  const [busy, setBusy] = useState(false);
+  const label = range ? `取消 A-B 循环（${fmtTime(range[0])} – ${fmtTime(range[1])}）`
+    : start !== undefined ? `设置 B 点并循环（A 点 ${fmtTime(start)}，右键取消）` : "A-B 循环：设置起点";
+  async function mark() {
+    if (range) { loop(null); return; }
+    setBusy(true);
+    try {
+      const [seconds] = await api.playerProgress();
+      if (start === undefined) {
+        if (seconds > player.duration_sec - 0.25) return onError("请先将进度移到片段开头");
+        setStart(seconds);
+      } else if (seconds < start + 0.25) onError("请在 A 点之后至少 0.25 秒处设置 B 点");
+      else { loop([start, seconds]); setStart(undefined); }
+    } catch (e) { onError(String(e)); }
+    finally { setBusy(false); }
+  }
+  return <button className={`icon-btn loop-button ${range || start !== undefined ? "active" : ""}`}
+    title={label} aria-label={label} aria-pressed={!!range} disabled={busy || !player.active_source || !player.duration_sec || player.loading}
+    onClick={mark} onKeyDown={e => { if (e.key === "Escape") setStart(undefined); }}
+    onContextMenu={e => { e.preventDefault(); setStart(undefined); if (range) loop(null); }}>
+    {start !== undefined && !range ? "B" : "A-B"}
+  </button>;
+}
+
+export function PlayerBar({ player, pending, quality, liked, lyricsOpen, queueOpen, setTimer, control, changeQuality, switchSource, toggleLike, toggleLyrics, toggleQueue, songMenu, onError, preset, setPreset, loop }: Props) {
   const [panel, setPanel] = useState<keyof typeof menus | null>(null);
-  const [preset, setPreset] = useState(profile.prefs.preset);
   const remaining = player.sleep_remaining_sec;
   const sleepLabel = remaining === null ? "定时暂停" : remaining ? `${fmtTime(remaining)} 后暂停` : "播完本首暂停";
   const [candidates, setCandidates] = useState<Track[] | null>(null);
@@ -146,6 +177,7 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
           </button>
           <button className="icon-btn" disabled={!player.queue.length} title="下一首 (Ctrl+→)" onClick={() => control("next")}><SkipForward size={19} fill="currentColor" /></button>
           <button className={`icon-btn ${queueOpen ? "active" : ""}`} title={`播放队列 (${player.queue.length})`} aria-expanded={queueOpen} onClick={toggleQueue}><ListMusic size={19} /></button>
+          <RepeatRange key={`${key}:${!!player.loop_range}`} player={player} loop={loop} onError={onError} />
         </div>
         <Progress key={track && `${track.source}:${track.id}`} player={player} control={control} />
       </div>

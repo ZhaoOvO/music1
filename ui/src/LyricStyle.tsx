@@ -8,7 +8,7 @@ import { Option } from "./LocalSettings";
 import { lyricRows, lyricWords, sungPosition, type LyricLine, type SungWord } from "./lyricTiming";
 
 const highlights = [
-  ["暖金", "var(--amber)", "#ffb978"], ["薄荷绿", "var(--jade)", "#62d99f"],
+  ["暖金", "var(--amber)", "#ffea70"], ["薄荷绿", "var(--jade)", "#62d99f"],
   ["天蓝", "var(--sky)", "#86ceff"], ["玫瑰粉", "var(--heart-red)", "#ff7291"],
 ];
 const fonts = ["var(--font-sans)", '"Microsoft YaHei", sans-serif', '"SimHei", sans-serif', '"KaiTi", serif', '"SimSun", serif'];
@@ -39,14 +39,14 @@ export function LyricColors({ custom = false, vertical = false }: { custom?: boo
 }
 
 function useBaseColor(vertical: boolean) {
-  return usePreference(vertical ? "lyrics.vBaseColor" : "lyrics.baseColor", vertical ? 0x70bcff : 0xffffff, 0, 0xffffff);
+  return usePreference(vertical ? "lyrics.vBaseColor" : "lyrics.baseColor", 0x70bcff, 0, 0xffffff);
 }
 
 function useVerseStyle(vertical: boolean) {
   const [font] = usePreference("lyrics.font", 0, 0, fonts.length - 1);
-  const [bold] = usePreference("lyrics.bold", vertical ? 0 : 1);
+  const [bold] = usePreference("lyrics.bold", 0);
   const [italic] = usePreference("lyrics.italic", 0);
-  const [outline] = usePreference("lyrics.outline", vertical ? 2 : 3, 0, 6);
+  const [outline] = usePreference("lyrics.outline", 2, 0, 6);
   const [shadow] = usePreference("lyrics.shadow", 1);
   const [opacity] = usePreference("lyrics.opacity", 100, 20, 100);
   const [backdrop] = usePreference("lyrics.backdrop", 0, 0, 100);
@@ -58,7 +58,7 @@ function useVerseStyle(vertical: boolean) {
     fontFamily: fonts[font], fontWeight: bold ? 700 : 400, fontStyle: italic ? "italic" : "normal",
     "--verse-align": ["start", "center", "end", "start"][align],
     "--verse-second": align === 3 ? "end" : "var(--verse-align)", opacity: opacity / 100,
-    WebkitTextStroke: `${outline}px ${hex(edge)}`, textShadow: !shadow ? "none" : vertical ? "0 2px 3px #0009" : "0 2px 4px #000d",
+    WebkitTextStroke: `${outline}px ${hex(edge)}`, textShadow: shadow ? "0 2px 3px #0009" : "none",
     backgroundColor: `rgb(12 12 16 / ${backdrop}%)`, "--lyrics-highlight": color.desktop, "--unsung": hex(base),
   } as CSSProperties;
 }
@@ -68,21 +68,22 @@ export interface LyricClock {
   listeners: Set<(ms: number) => void>;
 }
 
-export function TimedText({ clock, words, text, vertical, highlight = true }: {
-  clock: LyricClock; words: SungWord[]; text: string; vertical?: boolean; highlight?: boolean;
+export function TimedText({ clock, words, text, layout, highlight = true }: {
+  clock: LyricClock; words: SungWord[]; text: string; layout?: "horizontal" | "vertical" | "mini"; highlight?: boolean;
 }) {
   const inner = useRef<HTMLSpanElement>(null);
-  const column = useMemo(() => vertical && highlight ? words.map(w => w.text).join("") : undefined, [vertical, highlight, words]);
+  const vertical = layout === "vertical";
+  const desktop = vertical || layout === "horizontal";
+  const label = useMemo(() => desktop && highlight ? words.map(w => w.text).join("") : text, [desktop, highlight, words, text]);
   useLayoutEffect(() => {
     const span = inner.current!;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     let previous = -1, length = 0, viewport = 0;
     let offsets: number[] | undefined;
     function paint(ms: number) {
-      const position = sungPosition(words, ms);
-      const current = reduced.matches && !vertical ? Math.ceil(position) : position;
+      const current = sungPosition(words, ms);
       if (previous === current) return;
-      if (highlight && !vertical) {
+      if (highlight && !desktop) {
         // Touch only the changed range, including when seeking backwards.
         const first = previous < 0 ? 0 : Math.floor(Math.min(previous, current));
         const end = previous < 0 ? words.length : Math.ceil(Math.max(previous, current));
@@ -91,12 +92,12 @@ export function TimedText({ clock, words, text, vertical, highlight = true }: {
           word.style.setProperty("--sung", `${Math.max(0, Math.min(1, current - i)) * 100}%`);
         }
       }
-      if (length > viewport || (vertical && highlight)) {
+      if (length > viewport || (desktop && highlight)) {
         const index = Math.floor(current);
         const cursor = offsets && index < words.length
           ? offsets[index] + (offsets[index + 1] - offsets[index]) * (current - index)
           : length * current / words.length;
-        if (vertical && highlight) span.style.setProperty("--sung", `${cursor}px`);
+        if (desktop && highlight) span.style.setProperty("--sung", `${cursor}px`);
         if (length > viewport) {
           const follow = reduced.matches && offsets ? offsets[index] : cursor;
           const shift = Math.max(0, Math.min(length - viewport, follow - viewport / 2));
@@ -106,25 +107,26 @@ export function TimedText({ clock, words, text, vertical, highlight = true }: {
       previous = current;
     }
     let observer: ResizeObserver | undefined;
-    if (vertical !== undefined) {
+    if (layout) {
       const box = span.parentElement!;
       const measure = () => {
         length = vertical ? span.offsetHeight : span.offsetWidth;
         viewport = vertical ? box.clientHeight : box.clientWidth;
         span.style.transform = "";
-        if (vertical && highlight) {
+        if (desktop && highlight) {
           // Measure the shaped line, not isolated letters: preserve kerning across timing tags.
           const node = span.firstChild!;
           const range = document.createRange();
-          const top = span.getBoundingClientRect().top;
+          const axis = vertical ? "top" : "left";
+          const origin = span.getBoundingClientRect()[axis];
           let start = 0;
           offsets = words.map(word => {
             range.setStart(node, start);
             start += word.text.length;
             range.setEnd(node, start);
-            return range.getBoundingClientRect().top - top;
+            return range.getBoundingClientRect()[axis] - origin;
           });
-          offsets.push(range.getBoundingClientRect().bottom - top);
+          offsets.push(range.getBoundingClientRect()[vertical ? "bottom" : "right"] - origin);
         } else if (length > viewport && highlight) {
           offsets = Array.from(span.children, child => (child as HTMLElement).offsetLeft);
           offsets.push(length);
@@ -141,13 +143,10 @@ export function TimedText({ clock, words, text, vertical, highlight = true }: {
     return () => {
       clock.listeners.delete(paint);
       observer?.disconnect();
-      if (vertical && highlight) span.style.removeProperty("--sung");
+      if (desktop && highlight) span.style.removeProperty("--sung");
     };
-  }, [clock, words, vertical, highlight]);
-  if (vertical) {
-    const label = column ?? text;
-    return <span className="lyric-run" data-column={label} ref={inner}>{label}</span>;
-  }
+  }, [clock, words, layout, desktop, vertical, highlight]);
+  if (desktop) return <span className="lyric-run" data-lyric={label} ref={inner}>{label}</span>;
   return <span className="lyric-run" ref={inner}>
     {highlight ? words.map((word, i) => <span className="lyric-word" key={i}>{word.text}<span aria-hidden="true">{word.text}</span></span>) : text}
   </span>;
@@ -165,14 +164,15 @@ export const Verse = memo(function Verse({ lines, active, clock, duration, title
   const next = lines[active + 1];
   const words = useMemo(() => line && lyricWords(line, next?.ms, duration), [line, next, duration]);
   const double = mode === 3 && !message;
+  const layout = vertical ? "vertical" : "horizontal";
   return <div data-tauri-drag-region className={`desktop-verse${vertical ? " vertical" : ""}${reverse ? " reverse" : ""}`} style={style}>
     <div className="verse-line" style={{ fontSize: size }}>
-      {words ? <TimedText clock={clock} words={words} text={line.text} vertical={vertical} highlight={!!karaoke} /> : <span>{title}</span>}
+      {words ? <TimedText clock={clock} words={words} text={line.text} layout={layout} highlight={!!karaoke} /> : <span>{title}</span>}
     </div>
     {(message || secondary || double) && <div className="verse-line" style={{ fontSize: double ? size : Math.round(size * 0.69) }}>
       {words && secondary && secondary !== next?.text && !message
-        ? <TimedText clock={clock} words={words} text={secondary} vertical={vertical} highlight={false} />
-        : <span data-column={vertical && !message ? secondary : undefined}>{message || secondary}</span>}
+        ? <TimedText clock={clock} words={words} text={secondary} layout={layout} highlight={false} />
+        : <span data-lyric={message ? undefined : secondary}>{message || secondary}</span>}
     </div>}
   </div>;
 });
@@ -231,7 +231,7 @@ export function LyricStyleSettings({ vertical }: { vertical: boolean }) {
         <p className="view-sub">{vertical ? "竖排从右往左读。双列交替时，右列从上方开始，左列接唱。" : "双行交替时，上下两行轮流高亮。"}预告模式优先显示译文，没有译文时显示下一句。</p>
         <div className="lyric-grid">
           <Slider name={vertical ? "vSize" : "size"} label="字号" initial={vertical ? 26 : 34} min={20} max={46} />
-          <Slider name="outline" label="描边" initial={vertical ? 2 : 3} min={0} max={6} />
+          <Slider name="outline" label="描边" initial={2} min={0} max={6} />
           <Slider name="opacity" label="不透明度" initial={100} min={20} max={100} unit="%" />
           <Slider name="backdrop" label="底色浓度" initial={0} min={0} max={100} unit="%" />
         </div>
@@ -247,7 +247,7 @@ export function LyricStyleSettings({ vertical }: { vertical: boolean }) {
     </div>
     {screenError && <p role="alert">{screenError}</p>}
     <div className="lyric-grid">
-      <Option name="lyrics.bold" label="粗体" initial={vertical ? 0 : 1} /><Option name="lyrics.italic" label="斜体" initial={0} />
+      <Option name="lyrics.bold" label="粗体" initial={0} /><Option name="lyrics.italic" label="斜体" initial={0} />
       <Option name="lyrics.shadow" label="文字阴影" /><Option name="lyrics.translation" label="显示译文" />
       <Option name="lyrics.karaoke" label="卡拉 OK 高亮" description="优先跟随逐字或逐词时间。只有逐行时间时，按标点和节奏估算每个字的时长。" />
       <Option name="lyrics.onTop" label="始终置顶" />

@@ -41,13 +41,13 @@ export function MiniPlayer() {
 }
 
 function MiniLyric({ status, sheet }: { status: MiniStatus; sheet: MiniLyrics }) {
-  const { active, clock } = useLyricClock(sheet, status.position_sec, status.playing && !status.loading);
+  const { active, clock } = useLyricClock(sheet);
   const [karaoke] = usePreference("lyrics.karaoke", 1);
   const line = sheet.lines[Math.max(0, active)];
   const next = sheet.lines[Math.max(0, active) + 1];
   const words = useMemo(() => line && lyricWords(line, next?.ms, status.duration_sec), [line, next, status.duration_sec]);
   return <strong>{words
-    ? <TimedText clock={clock} words={words} text={line.text} vertical={false} highlight={!!karaoke} />
+    ? <TimedText clock={clock} words={words} text={line.text} layout="mini" highlight={!!karaoke} />
     : !status.track ? "Music1" : status.loading ? "正在加载…" : "暂无同步歌词"}</strong>;
 }
 
@@ -137,9 +137,14 @@ function MiniContent({ status, sheet, queue }: { status: MiniStatus; sheet: Mini
     onPointerEnter={dock.cancel} onPointerLeave={dock.schedule} onBlur={dock.schedule}>
     <div className="mini-body" data-tauri-drag-region
       onWheel={e => { if (!status.direct && e.deltaY) send("volume", Math.max(0, Math.min(1, volume - Math.sign(e.deltaY) * 0.05))); }}>
-      <div className="mini-disc" data-tauri-drag-region title="拖动封面移动窗口">
+      <button className="mini-disc" title="双击封面显示主窗口，拖动可移动小窗" aria-label="显示主窗口"
+        onDoubleClick={showMain} onClick={e => { if (e.detail === 0) showMain(); }}
+        draggable onDragStart={e => {
+          e.preventDefault();
+          getCurrentWindow().startDragging().catch(e => setError(String(e)));
+        }}>
         <Cover className="mini-art" src={track?.cover_url || "/music1.svg"} size={32} />
-      </div>
+      </button>
       <div className="mini-caption" data-tauri-drag-region>
         <MiniLyric status={status} sheet={sheet} />
         <span className="truncate">{level || (loading ? "正在获取音频…" : track ? track.artist || "未知歌手" : "打开主窗口选歌")}</span>

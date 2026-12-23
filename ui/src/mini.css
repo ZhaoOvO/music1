@@ -2,7 +2,7 @@ html.mini-window, .mini-window body, .mini-window #root { background: transparen
 .mini-player { height: 100%; padding: 22px 6px 6px; display: flex; flex-direction: column; }
 .mini-body { position: relative; z-index: 1; flex: 0 0 78px; padding: 0 9px 0 99px; border-radius: 10px; background: var(--bg-elevated); box-shadow: 0 3px 6px #0003; }
 .mini-player:has(.mini-queue) .mini-body { border-radius: 10px 10px 0 0; box-shadow: 0 3px 8px #0001; }
-.mini-player [data-tauri-drag-region] { cursor: move; }
+.mini-player [data-tauri-drag-region], .mini-player .mini-disc { cursor: move; }
 .mini-disc { position: absolute; left: 10px; top: -20px; width: 82px; height: 82px; border-radius: 50%; padding: 3px; background: color-mix(in srgb, var(--text-sub) 55%, var(--bg-root)); box-shadow: 0 4px 9px #0003; }
 .mini-art { width: 100%; height: 100%; border-radius: 50%; display: grid; place-items: center; object-fit: cover; background: var(--bg-root); color: var(--gold); pointer-events: none; }
 .mini-caption { display: grid; align-content: center; gap: 4px; height: 65px; text-align: center; padding-right: 8px; }
@@ -14,7 +14,7 @@ html.mini-window, .mini-window body, .mini-window #root { background: transparen
 .mini-body:is(:hover, :has(:focus-visible)) .mini-caption { opacity: 0; }
 .mini-body:is(:hover, :has(:focus-visible)) .mini-buttons { opacity: 1; pointer-events: auto; }
 .mini-tools, .mini-transport { display: flex; align-items: center; }
-.mini-tools strong { flex: 1; font-size: 13px; padding-inline: 7px 3px; }
+.mini-tools strong { flex: 1; font-size: 13px; text-align: center; padding-inline: 4px; }
 .mini-transport { justify-content: space-between; height: 34px; }
 .mini-buttons .icon-btn, .mini-buttons .heart-btn { width: 28px; height: 28px; }
 .mini-buttons .dock-play-btn { width: 31px; height: 31px; }

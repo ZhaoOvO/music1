@@ -133,6 +133,10 @@ export interface PlayerStatus {
   sample_rate_hz: number | null;
   bitrate_kbps: number | null;
   bit_depth: number | null;
+  channels?: number | null;
+  decoded_rate_hz?: number | null;
+  gain?: { mode: "off" | "estimate" | "track" | "album"; db: number; limited: boolean; missing: boolean };
+  loop_range?: [number, number];
   output?: OutputStatus;
   direct: boolean;
   play_mode: "list" | "single" | "shuffle";

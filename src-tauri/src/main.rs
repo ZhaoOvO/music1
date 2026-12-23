@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod alist_scan;
+mod artwork;
 mod downloads;
 mod hotkeys;
+mod lyric_tools;
 mod lyric_unlock;
 mod network;
 mod output;
@@ -27,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 struct AppState {
@@ -136,7 +138,7 @@ fn set_quality(state: State<'_, AppState>, quality: Quality) -> CmdResult<()> {
         .map_err(|e| e.to_string())
 }
 
-async fn control(agg: &Aggregator, action: &str, value: Option<f64>) -> CmdResult<()> {
+async fn control(app: &tauri::AppHandle, agg: &Aggregator, action: &str, value: Option<f64>) -> CmdResult<()> {
     let audio = &agg.audio;
     match action {
         "pause" => audio.pause(),
@@ -172,17 +174,21 @@ async fn control(agg: &Aggregator, action: &str, value: Option<f64>) -> CmdResul
         }
         _ => return Err("不支持的播放操作".into()),
     }
+    if matches!(action, "seek" | "pause" | "resume" | "toggle" | "stop") {
+        let _ = app.emit("lyric-sync", ());
+    }
     Ok(())
 }
 
 #[tauri::command]
 async fn player_control(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     volume: State<'_, volume::Feedback>,
     action: String,
     value: Option<f64>,
 ) -> CmdResult<PlayerStatus> {
-    control(&state.agg, &action, value).await?;
+    control(&app, &state.agg, &action, value).await?;
     let status = state.agg.audio.status();
     if action == "volume" {
         let level = if status.direct && status.volume > 0.0 { 1.0 } else { status.volume };
@@ -202,26 +208,47 @@ fn player_progress(state: State<'_, AppState>) -> (f64, Option<u32>) {
 }
 
 #[tauri::command]
-fn lyric_clock(state: State<'_, AppState>) -> (f64, bool) {
+fn lyric_clock(state: State<'_, AppState>) -> (f64, bool, bool) {
     state.agg.audio.lyric_clock()
 }
 
 #[tauri::command]
+fn visualizer_frame(state: State<'_, AppState>, mode: u8) -> Option<(f32, Vec<u8>)> {
+    state.agg.audio.visualizer_frame(mode)
+}
+
+#[tauri::command]
+fn set_loop_range(app: tauri::AppHandle, state: State<'_, AppState>, key: String, range: Option<[f64; 2]>) -> CmdResult<PlayerStatus> {
+    state.agg.audio.set_loop_range(&key, range).map_err(|e| e.to_string())?;
+    let _ = app.emit("lyric-sync", ());
+    Ok(state.agg.audio.status())
+}
+
+fn saved_lyrics(agg: &Aggregator, track: &Track) -> CmdResult<Option<LyricBundle>> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Saved { Plain(String), Bundle(LyricBundle) }
+    let saved = agg.storage.setting::<Saved>(&format!("lrc:{}", track.key())).map_err(|e| e.to_string())?;
+    Ok(saved.map(|item| match item {
+        Saved::Plain(lrc) => LyricBundle { lrc, ..Default::default() },
+        Saved::Bundle(bundle) => bundle,
+    }).filter(|bundle| !bundle.lrc.trim().is_empty()))
+}
+
+#[tauri::command]
 async fn get_lyrics(state: State<'_, AppState>, track: Track) -> CmdResult<(LyricBundle, bool)> {
-    let saved = state.agg.storage.setting::<String>(&format!("lrc:{}", track.key()))
-        .map_err(|e| e.to_string())?;
-    if let Some(lrc) = saved.filter(|s| !s.is_empty()) {
-        return Ok((LyricBundle { lrc, ..Default::default() }, true));
-    }
+    if let Some(saved) = saved_lyrics(&state.agg, &track)? { return Ok((saved, true)); }
     Ok((state.agg.get_lyrics(&track).await, false))
 }
 
 #[tauri::command]
-fn bind_lyrics(state: State<'_, AppState>, key: String, lrc: String) -> CmdResult<()> {
-    if key.is_empty() || lrc.len() > 1024 * 1024 {
+fn bind_lyrics(state: State<'_, AppState>, key: String, lrc: String, trans_lrc: Option<String>, roma_lrc: Option<String>) -> CmdResult<()> {
+    let bytes = lrc.len() + trans_lrc.as_ref().map_or(0, String::len) + roma_lrc.as_ref().map_or(0, String::len);
+    if key.is_empty() || bytes > 1024 * 1024 {
         return Err("请选择歌曲和不超过 1 MB 的同步歌词".into());
     }
-    state.agg.storage.save_setting(&format!("lrc:{key}"), &lrc).map_err(|e| e.to_string())
+    let bundle = LyricBundle { lrc, trans_lrc, roma_lrc };
+    state.agg.storage.save_setting(&format!("lrc:{key}"), &bundle).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -694,7 +721,8 @@ async fn watch_player(app: tauri::AppHandle) {
 }
 
 fn main() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("musicart", artwork::serve);
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
         let _ = show_main(app.clone(), false);
@@ -739,7 +767,15 @@ fn main() {
             let events = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::select! {
+                        Some((id, track)) = bg_agg.audio.next_started() => {
+                            bg_agg.schedule_cover(id, &track);
+                            let _ = events.emit_to("main", "player-changed", ());
+                            let _ = events.emit("lyric-sync", ());
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                    bg_agg.preload_next();
                     if let Some((index, track)) = bg_agg.audio.take_finished_auto_next() {
                         if !events.state::<AppState>().profile.prefs.lock().unwrap().auto_next() {
                             continue;
@@ -765,6 +801,14 @@ fn main() {
             let tray_agg = agg.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(event, TrayIconEvent::Click {
+                        button: MouseButton::Left, button_state: MouseButtonState::Up, ..
+                    }) {
+                        let _ = show_main(tray.app_handle().clone(), false);
+                    }
+                })
                 .tooltip("Music1 · 跨平台无感聚合播放器")
                 .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                     "show" => {
@@ -783,7 +827,7 @@ fn main() {
                         let handle = app_handle.clone();
                         let action = event.id.as_ref().to_string();
                         tauri::async_runtime::spawn(async move {
-                            if let Err(message) = control(&agg, &action, None).await {
+                            if let Err(message) = control(&handle, &agg, &action, None).await {
                                 let _ = handle.emit_to("main", "playback-error", message);
                             }
                         });
@@ -885,6 +929,14 @@ fn main() {
             get_player_status,
             player_progress,
             lyric_clock,
+            visualizer_frame,
+            set_loop_range,
+            artwork::search_artwork,
+            artwork::import_artwork,
+            artwork::choose_artwork,
+            artwork::download_artwork,
+            lyric_tools::search_lyric_versions,
+            lyric_tools::estimate_vocal_timing,
             get_lyrics,
             bind_lyrics,
             list_local_playlists,

@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import QRCode from "qrcode";
 import { api, emptyPlayer, isTauri } from "./api";
-import { Cover, PlayerBar, qualities } from "./PlayerBar";
+import { Cover, PlayerBar, qualities, presets } from "./PlayerBar";
 import { OutputSettings } from "./OutputSettings";
 import { ShortcutSettings, useGlobalShortcuts, useWindowKeydown } from "./ShortcutSettings";
 import { collectionSource, groupTracks, keyOf, mixTracks, playbackQueue, shareSource, type GroupBy } from "./library";
@@ -95,6 +95,7 @@ export function App() {
   const [loginStatus, setLoginStatus] = useState<Record<string, string>>({});
   const [recent, setRecent] = useState(profile.history.recent);
   const [player, setPlayer] = useState(emptyPlayer);
+  const [preset, setPreset] = useState(profile.prefs.preset);
   const lastVolume = useRef(0.85);
   const [requested, setPending] = useState<Track | null>(null);
   const pending = requested ?? player.pending_track ?? null;
@@ -250,6 +251,10 @@ export function App() {
     if (recordRecent) setRecent(prev => [current, ...prev.filter(t => keyOf(t) !== currentKey)].slice(0, 100));
     api.listOfflineCache().then(setCachedList).catch(err => flash(String(err), true));
   }, [currentKey, player.active_source, player.quality]);
+  useEffect(() => {
+    if (!current || !recordRecent) return;
+    setRecent(prev => prev[0] && keyOf(prev[0]) === currentKey && prev[0].cover_url !== current.cover_url ? [current, ...prev.slice(1)] : prev);
+  }, [currentKey, current?.cover_url]);
   useEffect(() => {
     if (!isTauri() || (recent === profile.history.recent && searchHistory === profile.history.searches &&
         following === profile.history.following && blocked === profile.history.blocked)) return;
@@ -455,6 +460,13 @@ export function App() {
       if (seek === seekSequence.current) setSeeking(null);
     }
   };
+  const loop = async (range: [number, number] | null) => {
+    const id = request.current;
+    try {
+      const status = await api.setLoop(currentKey, range);
+      if (request.current === id) setPlayer(status);
+    } catch (e) { flash(String(e), true); }
+  };
   const changeQuality = async (quality: Quality) => {
     if (!config) return;
     try {
@@ -479,7 +491,7 @@ export function App() {
   });
 
   useWindowKeydown(e => {
-       if (picker || context.menu || e.isComposing || e.repeat) return;
+       if (picker || context.menu || e.isComposing || e.repeat || document.querySelector("dialog[open]")) return;
        if (inspection) {
          if (e.key === "Escape") setInspection(null);
          return;
@@ -1087,13 +1099,12 @@ export function App() {
                 {configToggle("online_first", "优先尝试在线音源", "关闭时优先播放已有下载和缓存。开启后先尝试在线版本，不可用时再读取本机文件。")}
                 <h2>播放方式</h2>
                 <Option name="autoNext" label="自动播放下一首" description="关闭后播完当前歌曲就停止，单曲循环也会暂停。" />
-                {player.direct ? <p className="view-sub">直通时停用音效、自动平衡音量和渐入渐出。</p> : <>
-                  <Option name="normalize" label="自动平衡音量" initial={0} description="默认保留原始响度。开启后从下一首开始减小歌曲间的音量差异。" />
-                  <Option name="fade" label="音乐渐入渐出" initial={0} description="在歌曲开头和结尾各用约 1 秒平滑调整音量。" />
-                </>}
+                <Option name="gapless" label="无缝播放" description="自动连播时提前准备下一首。格式兼容且缓冲就绪时连续输出，不插入静音。" />
+                {player.direct ? <p className="view-sub">直通时停用音效、音量平衡和渐入渐出。</p> :
+                  <Option name="fade" label="音乐渐入渐出" initial={0} description="歌曲开头和结尾各平滑调整约 1 秒。启用时不使用无缝播放。" />}
                  <Option name="memoryPlayback" label="本地文件使用内存播放" initial={0} description="从下一首起，将不超过 128 MB 的本地或离线音频载入内存。大文件仍从磁盘读取。" />
                 <Option name="singleInsert" label="点播时只加入这一首" initial={0} description="保留队列，已有歌曲直接跳转。搜索结果、播放全部和批量播放仍替换队列。" />
-                {isTauri() && <OutputSettings flash={flash} player={player} pending={!!pending} />}
+                {isTauri() && <OutputSettings flash={flash} player={player} pending={!!pending} preset={presets[preset] ?? preset} />}
               </div>}
               {settings === "shortcuts" && <ShortcutSettings flash={flash} />}
               {settings === "download" && <div className="local-settings">
@@ -1376,7 +1387,7 @@ export function App() {
             </>
           )}
         </div>
-        {showLyrics && <LyricsStage key={currentKey} player={player} lyrics={lyrics} onClose={() => setShowLyrics(false)} />}
+        {showLyrics && <LyricsStage key={currentKey} player={player} lyrics={lyrics} loop={loop} onClose={() => setShowLyrics(false)} />}
         {showQueue && <>
           <div className="dismiss-layer" onClick={() => setShowQueue(false)} />
           <aside className="queue-drawer">
@@ -1405,6 +1416,7 @@ export function App() {
         {inspection && <SourceInspector tracks={inspection} close={() => setInspection(null)} openWeb={openWeb} />}
       </main>
       <PlayerBar player={playhead} pending={pending} quality={config?.preferred_quality} liked={favKeys.has(currentKey)}
+        preset={preset} setPreset={setPreset} loop={loop}
          songMenu={e => current && !pending && songMenu(e, [current], 0, "dock")}
         setTimer={seconds => api.setSleepTimer(seconds).then(setPlayer).catch(e => flash(String(e), true))}
         lyricsOpen={showLyrics} queueOpen={showQueue} control={control} changeQuality={changeQuality}

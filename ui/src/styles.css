@@ -308,7 +308,10 @@ label.setting-line, .setting-line input { cursor: pointer; }
 .cover-btn, .dock-cover { width: 50px; height: 50px; }
 .source-control { color: var(--gold-bright); gap: 2px; white-space: nowrap; flex-shrink: 0; }
 .dock-center { display: grid; gap: 3px; justify-items: center; }
-.dock-controls { gap: 15px; }
+.dock-controls { gap: 12px; position: relative; }
+.loop-button { position: absolute; left: calc(100% + 7px); font-size: 12px; font-weight: 600; }
+.seek-track { display: flex; flex: 1; min-width: 0; position: relative; }
+.seek-track > span { position: absolute; height: 12px; top: 2px; border-inline: 2px solid var(--gold-bright); background: var(--bg-tile-active); pointer-events: none; }
 .dock-play-btn { width: 39px; height: 39px; border-radius: 50%; }
 .dock-progress-row { width: 100%; max-width: 490px; gap: 10px; font-size: 11px; color: var(--text-sub); }
 .qq-range { flex: 1; width: 100%; margin: 0; min-width: 0; height: 16px; appearance: none; background: linear-gradient(to right, var(--gold) var(--filled), var(--line-strong) var(--filled)) center / 100% 3px no-repeat; cursor: pointer; }

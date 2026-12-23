@@ -264,6 +264,7 @@ struct Queue {
     bytes: usize,
     channels: usize,
     tail: usize,
+    latency_bits: u64,
     slots: Box<[UnsafeCell<Box<[u8]>>]>,
     written: AtomicUsize,
     read: AtomicUsize,
@@ -427,6 +428,7 @@ impl Session {
             bytes,
             channels: usize::from(channels),
             tail: 1 + (latency as usize).div_ceil(frames as usize).max(1),
+            latency_bits: latency as u64,
             slots: (0..count).map(|_| UnsafeCell::new(vec![0; block].into_boxed_slice())).collect(),
             written: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
@@ -589,7 +591,7 @@ impl Output {
     pub(super) fn pending_bits(&self) -> u64 {
         let q = &self.queue;
         let blocks = q.written.load(Relaxed).wrapping_sub(q.read.load(Acquire));
-        ((blocks * q.bytes + self.filled) * 8) as u64
+        ((blocks * q.bytes + self.filled) * 8) as u64 + q.latency_bits
     }
 
     pub(super) fn drain(&mut self) -> Result<()> {

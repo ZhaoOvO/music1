@@ -6,8 +6,58 @@
   grid-template-columns: minmax(0, 38%) minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   column-gap: 5%;
+  overflow: hidden;
+  isolation: isolate;
   padding: 0 5% 24px;
   background: var(--bg-root);
+}
+
+.visual-tools {
+  position: absolute;
+  left: 5%;
+  top: 8px;
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  gap: 2px;
+}
+.visual-tools button, .verse-repeat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--text-sub);
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+.visual-tools button:hover, .verse-repeat:hover:enabled { background: var(--bg-tile-hover); }
+.visual-tools button[aria-pressed=true], .verse-repeat[aria-pressed=true] { color: var(--gold-bright); background: var(--bg-tile-active); }
+.visual-light {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  opacity: .06;
+  background: radial-gradient(ellipse at 20% 36%, var(--gold) 0%, transparent 54%), radial-gradient(ellipse at 90% 95%, var(--sky), transparent 50%);
+}
+.visual-graph {
+  grid-row: 3;
+  grid-column: 1 / -1;
+  display: block;
+  width: 100%;
+  height: clamp(32px, 6vh, 66px);
+  color: var(--gold);
+  opacity: .8;
+}
+.lyrics-stage:has(.visual-graph) { grid-template-rows: auto minmax(0, 1fr) auto; }
+.lyrics-stage:has(.visual-graph) .lyrics-art { width: min(100%, 33vh, 340px); }
+@media (max-height: 710px) {
+  .lyrics-stage .lyrics-art { margin-bottom: 10px; }
+  .lyrics-stage .lyric-actions { gap: 6px 10px; margin-top: 7px; }
+}
+@media (max-width: 1100px) {
+  .lyrics-stage .lyrics-stage-bar { gap: 5px; }
+  .visual-tools button { padding-inline: 5px; }
 }
 
 .lyrics-stage-bar,
@@ -94,7 +144,7 @@
   box-shadow: 0 16px 36px var(--shadow);
 }
 
-.lyrics-art img {
+.lyrics-art > img {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -170,6 +220,9 @@
   cursor: pointer;
   outline-offset: -2px;
 }
+
+.range-instruction { pointer-events: none; }
+.lyrics-lines button[data-selected] { background: var(--bg-tile-active); border-radius: 8px; }
 
 .lyrics-lines button:hover {
   color: var(--text-main);
@@ -347,6 +400,7 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
 }
 .desktop-verse.reverse { flex-direction: column-reverse; }
 .desktop-verse.vertical {
+  --lyric-direction: to bottom;
   writing-mode: vertical-rl;
   text-orientation: mixed;
   height: 100%;
@@ -360,17 +414,16 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
   block-size: 1.3em;
   overflow: hidden;
   --line-align: var(--verse-align);
-  text-align: var(--line-align);
+  display: flex;
+  justify-content: safe var(--line-align);
 }
 .desktop-verse:not(.reverse) .verse-line + .verse-line,
 .desktop-verse.reverse .verse-line:first-child { --line-align: var(--verse-second); }
-.verse-line > span { position: relative; display: block; inline-size: max-content; min-inline-size: 100%; padding-inline: 5px; }
-.vertical .verse-line { display: flex; justify-content: safe var(--line-align); }
-.vertical .verse-line > span { flex: none; min-inline-size: 0; }
-.vertical .verse-line:first-child { --sung: 100%; }
-.vertical [data-column] { color: var(--unsung); }
-.vertical [data-column]::after {
-  content: attr(data-column) / "";
+.verse-line > span { position: relative; flex: none; inline-size: max-content; padding-inline: 5px; }
+.verse-line:first-child { --sung: 100%; }
+.verse-line [data-lyric] { color: var(--unsung); }
+.verse-line [data-lyric]::after {
+  content: attr(data-lyric) / "";
   position: absolute;
   inset: 0;
   padding-inline: inherit;
@@ -380,9 +433,9 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
   --tip: color-mix(in srgb, var(--unsung) 25%, white);
   --middle: color-mix(in srgb, var(--unsung) 76%, #00468f);
   background-image:
-    linear-gradient(to bottom, color-mix(in srgb, var(--lyrics-highlight) 50%, white),
+    linear-gradient(var(--lyric-direction, to right), color-mix(in srgb, var(--lyrics-highlight) 50%, white),
       var(--lyrics-highlight) min(1.25em, var(--sung, 0px)), var(--lyrics-highlight) var(--sung, 0px), transparent var(--sung, 0px)),
-    linear-gradient(to bottom, var(--tip), var(--unsung) 30%, var(--middle) 52%, var(--unsung) 75%, var(--tip));
+    linear-gradient(var(--lyric-direction, to right), var(--tip), var(--unsung) 30%, var(--middle) 52%, var(--unsung) 75%, var(--tip));
   background-clip: text;
 }
 .verse-line + .verse-line, .lyric-word { color: var(--unsung); }

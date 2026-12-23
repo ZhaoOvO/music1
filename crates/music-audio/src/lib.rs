@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
-use music_model::{CachedEntry, PlayMode, PlayerStatus, Quality, StreamSource, Track};
+use music_model::{CachedEntry, Normalization, PlayMode, PlayerStatus, Quality, StreamSource, Track};
 use music_storage::Storage;
 use reqwest::Client;
 use rodio::{Player, Source};
@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -26,8 +27,14 @@ mod direct;
 mod effects;
 #[cfg(windows)]
 mod exclusive;
+mod gain;
+mod gapless;
 mod output;
 mod progressive;
+mod repeat;
+mod visualizer;
+mod vocals;
+pub use gapless::Preload;
 pub use output::{OutputDevice, OutputPreference, OutputSelection};
 
 #[derive(Debug, thiserror::Error)]
@@ -101,7 +108,7 @@ fn auto_budget(_: &Path) -> io::Result<u64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "自动缓存上限仅支持 Windows"))
 }
 
-fn check_cache_dir(dir: &Path, create: bool) -> io::Result<()> {
+pub fn check_cache_dir(dir: &Path, create: bool) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -152,7 +159,7 @@ fn check_cache_dir(dir: &Path, create: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn plain_cache_file(path: &Path) -> bool {
+pub fn plain_cache_file(path: &Path) -> bool {
     path.parent()
         .is_some_and(|dir| check_cache_dir(dir, false).is_ok())
         && path
@@ -350,7 +357,10 @@ struct SharedState {
     playback_error: Option<String>,
     pending_http: Option<tokio::sync::oneshot::Sender<()>>,
     preserve_position: bool,
-    normalize: bool,
+    normalize: Normalization,
+    gapless: bool,
+    transition: gapless::Transition,
+    lyric_delays: output::LyricDelays,
     memory_playback: bool,
     status: PlayerStatus,
     sink: Option<Arc<Sink>>,
@@ -366,6 +376,15 @@ struct SharedState {
 impl SharedState {
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn output_delay(&self) -> f64 {
+        let output = &self.status.output;
+        let Some(format) = &output.format else { return 0.0 };
+        if self.status.direct { return 0.0; }
+        // Exclusive output prepares the next period while WASAPI plays the previous one.
+        let periods = if output.exclusive { 2.0 } else { 1.0 };
+        f64::from(output.buffer_frames.unwrap_or_default()) * periods / f64::from(format.rate)
     }
 
     fn signal(&self) -> Option<output::Signal> {
@@ -392,6 +411,8 @@ impl SharedState {
     }
 
     fn fail_playback(&mut self, error: String) {
+        self.reset_transition();
+        self.status.loop_range = None;
         let Some(sink) = &self.sink else { return };
         self.status.position_sec = self.position();
         sink.stop();
@@ -411,6 +432,7 @@ impl SharedState {
     }
 
     fn poll_playback(&mut self) {
+        self.promote();
         let Some(sink) = &self.sink else { return };
         let empty = sink.empty();
         let failure = self.file.as_ref()
@@ -419,6 +441,8 @@ impl SharedState {
         if let Some(error) = failure {
             self.fail_playback(error.clone());
         } else if empty {
+            self.reset_transition();
+            self.status.loop_range = None;
             self.status.playing = false;
             self.status.position_sec = self.status.duration_sec;
             self.status.output = Default::default();
@@ -483,6 +507,7 @@ impl SharedState {
     }
 
     fn set_queue(&mut self, tracks: Vec<Track>, index: usize) {
+        self.reset_transition();
         self.status.queue = tracks;
         self.status.queue_index = index.min(self.status.queue.len().saturating_sub(1));
     }
@@ -546,9 +571,9 @@ impl CacheRoots {
         Ok(owned)
     }
 
-    fn evict(&self, storage: &Storage, playing: Option<&Path>, bytes: u64) -> Result<usize> {
+    fn evict(&self, storage: &Storage, playing: Option<&Path>, upcoming: Option<&Path>, bytes: u64) -> Result<usize> {
         let removed = storage.enforce_cache_budget(bytes, |key, path| {
-            Some(path) != playing && self.owns_cache_file(key, path)
+            Some(path) != playing && Some(path) != upcoming && self.owns_cache_file(key, path)
         })?;
         Ok(removed.len())
     }
@@ -556,6 +581,7 @@ impl CacheRoots {
 
 #[derive(Clone)]
 pub struct AudioEngine {
+    wake: Arc<tokio::sync::Notify>,
     tx: mpsc::Sender<AudioRequest>,
     state: Arc<Mutex<SharedState>>,
     // Keep an offline file protected from lookup through decoder installation.
@@ -590,6 +616,7 @@ impl AudioEngine {
             .build()?;
 
         Ok(Self {
+            wake: Arc::default(),
             tx,
             state,
             // A disconnected cache drive must not prevent startup or local playback.
@@ -637,10 +664,15 @@ impl AudioEngine {
             .insert(dir.to_path_buf());
     }
 
+    pub fn owned_audio_file(&self, entry: &CachedEntry) -> bool {
+        self.cache.lock().unwrap().owns_entry(entry).unwrap_or(false)
+    }
+
     pub fn clear_cache(&self) -> Result<usize> {
         let cache = self.cache.lock().unwrap();
+        self.state.lock().unwrap().reset_transition();
         cache
-            .evict(&self.storage, self.playing_path().as_deref(), 0)
+            .evict(&self.storage, self.playing_path().as_deref(), None, 0)
             .map_err(|e| AudioError::Rejected(format!("清理缓存失败，请检查文件权限：{e}")))
     }
 
@@ -660,6 +692,7 @@ impl AudioEngine {
 
     pub fn begin_play(&self, track: &Track, preserve_position: bool) -> u64 {
         let mut st = self.state.lock().unwrap();
+        st.reset_transition();
         st.generation = st.generation.wrapping_add(1);
         st.pending_http = None;
         st.preserve_position = preserve_position;
@@ -674,6 +707,38 @@ impl AudioEngine {
 
     pub fn is_current(&self, id: u64) -> bool {
         self.state.lock().unwrap().generation == id
+    }
+
+    pub fn current_track(&self) -> Option<Track> {
+        self.state.lock().unwrap().status.current_track.clone()
+    }
+
+    pub fn replace_cover(&self, key: &str, url: Option<String>) {
+        let mut st = self.state.lock().unwrap();
+        let status = &mut st.status;
+        let Some(current) = status.current_track.as_mut().filter(|t| t.key() == key) else { return };
+        for track in &mut status.queue {
+            if track.source == current.source && track.id == current.id {
+                track.cover_url.clone_from(&url);
+            }
+        }
+        current.cover_url = url;
+        st.changed();
+    }
+
+    pub fn fill_cover(&self, id: u64, url: &str) {
+        let mut st = self.state.lock().unwrap();
+        if st.active_generation != id { return; }
+        let status = &mut st.status;
+        let Some(track) = &mut status.current_track else { return };
+        if track.cover_url.as_deref().is_some_and(|s| !s.trim().is_empty()) { return; }
+        track.cover_url = Some(url.to_owned());
+        if let Some(item) = status.queue.get_mut(status.queue_index) {
+            if item.source == track.source && item.id == track.id && item.cover_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                item.cover_url.clone_from(&track.cover_url);
+            }
+        }
+        st.changed();
     }
 
     pub fn finish_play(&self, id: u64, update: QueueUpdate<'_>) -> bool {
@@ -764,18 +829,14 @@ impl AudioEngine {
                 "不是应用管理的缓存文件，无法删除".into(),
             ));
         }
-        if self
-            .state
-            .lock()
-            .unwrap()
-            .file
-            .as_ref()
-            .is_some_and(|f| f.path == path)
-        {
+        let mut st = self.state.lock().unwrap();
+        if st.upcoming_path() == Some(path) { st.reset_transition(); }
+        if st.file.as_ref().is_some_and(|f| f.path == path) {
             return Err(AudioError::Rejected(
                 "该文件正在使用，请停止播放后再删除".into(),
             ));
         }
+        drop(st);
         match self.storage.remove_offline_cache(key, &entry.file_path) {
             Ok(true) => Ok(()),
             Ok(false) => Err(AudioError::Rejected("缓存已更新，请刷新后重试".into())),
@@ -806,6 +867,7 @@ impl AudioEngine {
         play_id: Option<u64>,
         primary: &Track,
         stream: &StreamSource,
+        playback: bool,
     ) -> Result<(PlaybackFile, CachedEntry, Option<progressive::Transfer>)> {
         let check_pending = || match play_id {
             Some(id) => self.state.lock().unwrap().check_pending(id),
@@ -815,7 +877,7 @@ impl AudioEngine {
         let key = primary.key();
         let ext = sanitize_ext(&stream.ext);
         let (staged, handle) = self.stage_cache(&key, &ext, play_id.unwrap_or_default())?;
-        let (resp, ranged) = progressive::request(&self.client, stream, play_id.is_some()).await?;
+        let (resp, ranged) = progressive::request(&self.client, stream, playback).await?;
         check_pending()?;
         let (written, transfer) = if let Some(len) = ranged {
             let transfer = progressive::Transfer::start(
@@ -866,8 +928,8 @@ impl AudioEngine {
             size_bytes: written,
             lrc: None,
             trans_lrc: None,
-            pinned: play_id.is_none(),
-            downloaded: play_id.is_none(),
+            pinned: !playback,
+            downloaded: !playback,
         };
         Ok((staged, entry, transfer))
     }
@@ -881,7 +943,7 @@ impl AudioEngine {
         if !stream.cacheable {
             return Err(AudioError::Rejected("该音源仅支持在线播放".into()));
         }
-        let (staged, entry, _) = self.stage_stream(None, primary, stream).await?;
+        let (staged, entry, _) = self.stage_stream(None, primary, stream, false).await?;
         self.commit_download(staged, &entry, max_cache_gb)
     }
 
@@ -907,7 +969,8 @@ impl AudioEngine {
                 return Ok(());
             }
         }
-        self.publish_cache(&cache, entry, playing.as_deref(), max_cache_gb)?;
+        let next = self.state.lock().unwrap().upcoming_path().map(Path::to_owned);
+        self.publish_cache(&cache, entry, playing.as_deref(), next.as_deref(), max_cache_gb)?;
         staged.temporary = false;
         Ok(())
     }
@@ -926,7 +989,7 @@ impl AudioEngine {
             st.pending_http = Some(cancel);
         }
         let prepare = async {
-            let (mut file, entry, transfer) = self.stage_stream(Some(id), primary, stream).await?;
+            let (mut file, entry, transfer) = self.stage_stream(Some(id), primary, stream, true).await?;
             let path = file.path.clone();
             if let Some(transfer) = transfer {
                 let (normalize, direct) = {
@@ -937,19 +1000,7 @@ impl AudioEngine {
                     transfer.prepare(&path, stream.quality, normalize, direct).await?;
                 file.progressive = Some(playback);
                 self.install(id, file, primary, &stream.resolved_from, audio)?;
-                if !stream.cacheable {
-                    return Ok(path);
-                }
-                let engine = self.clone();
-                tokio::spawn(async move {
-                    if let Ok(Ok(())) = complete.await {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if verify_download(Path::new(&entry.file_path), &entry.track).is_ok() {
-                                engine.publish_playing(id, &entry, max_cache_gb);
-                            }
-                        }).await;
-                    }
-                });
+                if stream.cacheable { self.cache_when_ready(id, entry, Some(complete), max_cache_gb); }
             } else {
                 self.play_file(
                     id, file, primary, &stream.resolved_from, false, Some(stream.quality),
@@ -967,6 +1018,20 @@ impl AudioEngine {
         }
     }
 
+    fn cache_when_ready(&self, id: u64, entry: CachedEntry, complete: Option<tokio::task::JoinHandle<Result<()>>>, limit: u64) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Some(task) = complete {
+                if !matches!(task.await, Ok(Ok(()))) { return; }
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                if engine.is_current(id) && verify_download(Path::new(&entry.file_path), &entry.track).is_ok() {
+                    engine.publish_playing(id, &entry, limit);
+                }
+            }).await;
+        });
+    }
+
     fn publish_playing(&self, id: u64, entry: &CachedEntry, max_cache_gb: u64) {
         let cache = self.cache.lock().unwrap();
         let mut st = self.state.lock().unwrap();
@@ -975,10 +1040,10 @@ impl AudioEngine {
         if st.generation != id {
             return;
         }
-        if let Some(active) = st.file.as_mut().filter(|file| file.path == path) {
-            if self.publish_cache(&cache, entry, Some(path), max_cache_gb).is_ok() {
-                active.temporary = false;
-            }
+        if st.file.as_ref().is_some_and(|file| file.path == path)
+            && self.publish_cache(&cache, entry, Some(path), st.upcoming_path(), max_cache_gb).is_ok()
+        {
+            st.file.as_mut().unwrap().temporary = false;
         }
     }
 
@@ -987,6 +1052,7 @@ impl AudioEngine {
         cache: &CacheRoots,
         entry: &CachedEntry,
         playing: Option<&Path>,
+        upcoming: Option<&Path>,
         max_cache_gb: u64,
     ) -> Result<()> {
         if !cache.owns_entry(entry)? || fs::metadata(&entry.file_path)?.len() != entry.size_bytes {
@@ -1005,7 +1071,7 @@ impl AudioEngine {
         self.storage.upsert_offline_cache(entry)?;
         if let Some(previous) = previous {
             let old = Path::new(&previous);
-            if old != Path::new(&entry.file_path) && Some(old) != playing {
+            if old != Path::new(&entry.file_path) && Some(old) != playing && Some(old) != upcoming {
                 let _ = fs::remove_file(old);
             }
         }
@@ -1015,7 +1081,7 @@ impl AudioEngine {
             Some(max_cache_gb.saturating_mul(GIB))
         };
         if let Some(bytes) = budget {
-            let _ = cache.evict(&self.storage, playing, bytes);
+            let _ = cache.evict(&self.storage, playing, upcoming, bytes);
         }
         Ok(())
     }
@@ -1081,6 +1147,7 @@ impl AudioEngine {
 
     pub fn pause(&self) {
         let mut st = self.state.lock().unwrap();
+        st.promote();
         if let Some(sink) = st.sink.as_ref().filter(|_| st.status.playing) {
             sink.pause();
             st.status.playing = false;
@@ -1091,7 +1158,12 @@ impl AudioEngine {
 
     pub fn resume(&self) {
         let mut st = self.state.lock().unwrap();
+        st.promote();
         if let Some(sink) = st.sink.as_ref().filter(|s| !st.status.playing && !s.empty()) {
+            if let Some(playback) = st.file.as_ref().and_then(|f| f.progressive.as_ref()) {
+                let clock = &playback.clock;
+                clock.audible_from.store(clock.position.load(Relaxed), Relaxed);
+            }
             sink.play();
             st.status.playing = true;
             st.changed();
@@ -1119,6 +1191,7 @@ impl AudioEngine {
 
     pub fn stop(&self) {
         let mut st = self.state.lock().unwrap();
+        st.reset_transition();
         if let Some(sink) = st.sink.take() {
             sink.stop();
             let _ = self.tx.send(AudioRequest::PlaybackChanged);
@@ -1127,6 +1200,8 @@ impl AudioEngine {
             generation: st.generation.wrapping_add(1),
             revision: st.revision.wrapping_add(1),
             normalize: st.normalize,
+            gapless: st.gapless,
+            lyric_delays: std::mem::take(&mut st.lyric_delays),
             direct: st.direct.clone(),
             before_mute: st.before_mute,
             memory_playback: st.memory_playback,
@@ -1142,6 +1217,7 @@ impl AudioEngine {
 
     pub fn set_volume(&self, vol: f32) {
         let mut st = self.state.lock().unwrap();
+        st.promote();
         let mut volume = vol.clamp(0.0, MAX_VOLUME);
         if !volume.is_finite() || st.status.volume == volume {
             return;
@@ -1158,22 +1234,35 @@ impl AudioEngine {
             st.before_mute = None;
         }
         st.status.volume = volume;
+        st.sync_queued_mute();
         st.changed();
         if let Some(sink) = &st.sink {
             sink.set_volume(st.status.volume);
         }
     }
 
-    pub fn set_normalization(&self, enabled: bool) {
-        self.state.lock().unwrap().normalize = enabled;
+    pub fn set_normalization(&self, mode: Normalization) {
+        let mut st = self.state.lock().unwrap();
+        if st.normalize != mode {
+            st.normalize = mode;
+            st.reset_transition();
+        }
     }
 
     pub fn set_fade(&self, enabled: bool) {
-        self.state.lock().unwrap().effects.set_fade(enabled);
+        let mut st = self.state.lock().unwrap();
+        if st.effects.fading() != enabled {
+            st.effects.set_fade(enabled);
+            st.reset_transition();
+        }
     }
 
     pub fn set_memory_playback(&self, enabled: bool) {
-        self.state.lock().unwrap().memory_playback = enabled;
+        let mut st = self.state.lock().unwrap();
+        if st.memory_playback != enabled {
+            st.memory_playback = enabled;
+            st.reset_transition();
+        }
     }
 
     pub fn set_effect(&self, preset: &str) -> Result<()> {
@@ -1200,9 +1289,14 @@ impl AudioEngine {
             st.changed();
             return Ok(());
         }
+        st.promote();
+        let position = clamp_position(position_sec, st.status.duration_sec);
+        if st.status.loop_range.is_some_and(|[a, b]| position < a || position >= b) {
+            st.status.loop_range = None;
+            st.reset_transition();
+        }
         let playback = st.file.as_ref().and_then(|file| file.progressive.as_ref())
             .ok_or_else(|| AudioError::Rejected("当前没有正在播放的歌曲".into()))?;
-        let position = clamp_position(position_sec, st.status.duration_sec);
         let time = Duration::try_from_secs_f64(position)
             .map_err(|_| AudioError::Rejected("无效的播放时间".into()))?;
         playback.clock.request_seek(time);
@@ -1218,6 +1312,7 @@ impl AudioEngine {
 
     pub fn cycle_mode(&self) {
         let mut st = self.state.lock().unwrap();
+        st.reset_transition();
         st.status.play_mode = match st.status.play_mode {
             PlayMode::List => PlayMode::Single,
             PlayMode::Single => PlayMode::Shuffle,
@@ -1232,6 +1327,10 @@ impl AudioEngine {
 
     pub fn set_sleep_timer(&self, seconds: Option<u32>) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if seconds == Some(0) {
+            st.status.loop_range = None;
+            st.reset_transition();
+        }
         st.sleep = match seconds {
             None => None,
             Some(0) if st.sink.is_some() => Some(SleepTimer::EndOfTrack),
@@ -1263,10 +1362,23 @@ impl AudioEngine {
         })
     }
 
-    // The desktop overlay needs a faster clock, not a copy of the entire queue.
-    pub fn lyric_clock(&self) -> (f64, bool) {
+    /// Audible seconds, transport playing, and whether highlights may advance between samples.
+    pub fn lyric_clock(&self) -> (f64, bool, bool) {
         let st = self.state.lock().unwrap();
-        (st.position(), st.status.playing)
+        let playing = st.status.playing;
+        let offset = st.lyric_delay();
+        let calibrated = |seconds: f64, advancing| (
+            clamp_position((seconds - offset).max(0.0), st.status.duration_sec), playing, advancing,
+        );
+        let Some(clock) = st.clock().filter(|_| playing && st.status.output.format.is_some()) else {
+            return calibrated(st.position(), false);
+        };
+        if clock.pending_seek().is_some() || clock.buffering.load(Acquire) {
+            return calibrated(st.position(), false);
+        }
+        let floor = if st.status.direct { 0.0 } else { Duration::from_nanos(clock.audible_from.load(Relaxed)).as_secs_f64() };
+        let audible = clock.position().as_secs_f64() - st.output_delay();
+        calibrated(audible.max(floor), audible > floor && audible > offset)
     }
 
     /// Changes to the status snapshot, excluding the running clock and countdown.
@@ -1279,7 +1391,8 @@ impl AudioEngine {
     }
 
     pub fn status(&self) -> PlayerStatus {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        st.promote();
         let mut status = st.status.clone();
         (status.position_sec, status.sleep_remaining_sec) = st.progress();
         status

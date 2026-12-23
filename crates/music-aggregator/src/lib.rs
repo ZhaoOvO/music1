@@ -8,7 +8,10 @@ use music_storage::Storage;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 
+mod artwork;
+mod gapless;
 mod playback;
 mod probe;
 pub use playback::PlayOptions;
@@ -74,7 +77,7 @@ pub struct Aggregator {
     pub audio: AudioEngine,
     pub agent: AgentCopilot,
     queue_sources: Arc<Mutex<HashMap<String, Vec<Track>>>>,
-    lyric_refreshes: Arc<Mutex<HashSet<String>>>,
+    artwork_lock: Arc<Mutex<Option<(String, Vec<u8>)>>>,
 }
 
 impl Aggregator {
@@ -92,7 +95,7 @@ impl Aggregator {
             audio,
             agent,
             queue_sources: Arc::default(),
-            lyric_refreshes: Arc::default(),
+            artwork_lock: Arc::default(),
         }
     }
 
@@ -181,6 +184,7 @@ impl Aggregator {
             all_tracks.extend(lists.iter_mut().filter_map(Iterator::next));
         }
 
+        self.storage.apply_artwork(&mut all_tracks)?;
         let mut groups = group_tracks(all_tracks, &logged_in, &cfg);
         rank_search_results(&mut groups, q, &cfg);
         Ok(groups)
@@ -198,7 +202,11 @@ impl Aggregator {
         }
         match self.scripts.get_playlist_detail(source, input).await {
             Err(music_script::ScriptError::User(message)) => Err(AggregatorError::Unavailable(message)),
-            result => Ok(result?),
+            result => {
+                let mut playlist = result?;
+                self.storage.apply_artwork(&mut playlist.tracks)?;
+                Ok(playlist)
+            }
         }
     }
 
@@ -213,6 +221,39 @@ impl Aggregator {
         Ok(lists.into_iter().flatten().collect())
     }
 
+    async fn find_cover(&self, track: &Track) -> Option<(String, Vec<u8>)> {
+        if standalone(&track.source) || track.title.trim().is_empty() {
+            return None;
+        }
+        let artist = primary_artist(&track.artist);
+        let known = !artist.is_empty() && artist != "未知歌手";
+        let query = if known { format!("{} {artist}", track.title) } else { track.title.clone() };
+        let title = (!known).then(|| normalize_core_title(&track.title));
+        // Apple can fall back from its regional catalog to web search before trying the US store.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        for (source, budget) in [("apple", 8), ("qq", 4)] {
+            let request = self.scripts.search(source, &query, 8);
+            let limit = deadline.min(Instant::now() + Duration::from_secs(budget));
+            let Ok(Ok(mut hits)) = timeout_at(limit, request).await else { continue };
+            hits.retain(|hit| {
+                let Some(url) = hit.cover_url.as_deref().and_then(|s| reqwest::Url::parse(s).ok()) else { return false };
+                if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+                    return false;
+                }
+                // A title alone may identify dozens of recordings by different artists.
+                let Some(title) = &title else { return true };
+                *title == normalize_core_title(&hit.title) && ((track.duration_sec > 0 && hit.duration_sec > 0)
+                    || (!track.album.is_empty() && normalize_text(&track.album) == normalize_text(&hit.album)))
+            });
+            let Some(hit) = metadata_match(track, &hits, source, known) else { continue };
+            let url = hit.cover_url.as_ref()?;
+            if let Ok(Some(bytes)) = timeout_at(deadline, self.fetch_cover(url, Duration::from_secs(4))).await {
+                return Some((url.clone(), bytes));
+            }
+        }
+        None
+    }
+
     pub async fn get_lyrics(&self, track: &Track) -> LyricBundle {
         if standalone(&track.source) {
             return LyricBundle::default();
@@ -220,63 +261,33 @@ impl Aggregator {
         let key = track.key();
         let bound = self.storage.get_binding(&key).ok().flatten()
             .filter(|t| t.source != track.source || t.id != track.id);
+        if let Some(lyrics) = self.lookup_lyrics(track, bound.as_ref()).await {
+            let _ = self.storage.save_cached_lyrics(&key, &lyrics);
+            return lyrics;
+        }
         for t in bound.iter().chain([track]).filter(|t| t.source == "local") {
             if let Some(path) = t.extra.get("path") {
                 if self.storage.is_local_indexed(path).unwrap_or(false) {
                     let file = std::path::Path::new(path).with_extension("lrc");
                     if let Ok(lrc) = std::fs::read_to_string(file) {
-                        if !lrc.trim().is_empty() {
-                            let lyrics = LyricBundle { lrc, ..Default::default() };
-                            let _ = self.storage.save_cached_lyrics(&key, &lyrics);
-                            return lyrics;
+                        if has_synced_line(&lrc) {
+                            return LyricBundle { lrc, ..Default::default() };
                         }
                     }
                 }
             }
         }
-        if let Ok(Some(cached)) = self.storage.cached_lyrics(&key) {
-            // Serve offline lyrics immediately. Older downloads only cached line timestamps.
-            if !word_synced(&cached.lrc) && self.mark_lyric_refresh(&key) {
-                let agg = self.clone();
-                let track = track.clone();
-                tokio::spawn(async move {
-                    let lookup = agg.lookup_lyrics(&track, bound.as_ref(), true);
-                    if let Ok(Some(lyrics)) = tokio::time::timeout(Duration::from_secs(4), lookup).await {
-                        if let Ok(Some(old)) = agg.storage.cached_lyrics(&key) {
-                            let _ = agg.storage.save_cached_lyrics(&key, &inherit_translations(lyrics, Some(old)));
-                        }
-                    }
-                });
-            }
-            return cached;
-        }
-        let lyrics = self.lookup_lyrics(track, bound.as_ref(), false).await.unwrap_or_default();
-        if !lyrics.lrc.is_empty() {
-            let _ = self.storage.save_cached_lyrics(&key, &lyrics);
-            if !word_synced(&lyrics.lrc) {
-                self.mark_lyric_refresh(&key);
-            }
-        }
-        lyrics
+        self.storage.cached_lyrics(&key).ok().flatten().unwrap_or_default()
     }
 
-    fn mark_lyric_refresh(&self, key: &str) -> bool {
-        let mut refreshed = self.lyric_refreshes.lock().unwrap();
-        if refreshed.contains(key) {
-            return false;
-        }
-        if refreshed.len() >= 256 {
-            refreshed.clear();
-        }
-        refreshed.insert(key.to_owned())
-    }
-
-    async fn lookup_lyrics(&self, track: &Track, bound: Option<&Track>, timed_only: bool) -> Option<LyricBundle> {
+    async fn lookup_lyrics(&self, track: &Track, bound: Option<&Track>) -> Option<LyricBundle> {
+        // Bound the offline wait without losing a line-timed result to a slow word-timing upgrade.
+        let deadline = Instant::now() + Duration::from_secs(4);
         let direct = bound.into_iter().chain([track]).map(|t| (t.source.as_str(), Some(t)));
         let searches = ["netease", "qishui", "qq", "kuwo"].into_iter().map(|src| (src, None));
         let mut fallback = None;
         for (src, candidate) in direct.chain(searches) {
-            let upgrading = timed_only || fallback.is_some();
+            let upgrading = fallback.is_some();
             if matches!(src, "local" | "alist") || (catalog_only(src) && !matches!(src, "qianqian" | "gdstudio")) {
                 continue;
             }
@@ -293,18 +304,19 @@ impl Aggregator {
                     self.search_lyrics(track, src, upgrading).await
                 }
             };
-            let result = if upgrading {
-                tokio::time::timeout(Duration::from_secs(2), request).await.ok().flatten()
-            } else {
-                request.await
-            };
-            if let Some(lyrics) = result {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let limit = deadline.min(now + Duration::from_secs(2));
+            if let Ok(Some(lyrics)) = timeout_at(limit, request).await {
+                if !has_synced_line(&lyrics.lrc) {
+                    continue;
+                }
                 if word_synced(&lyrics.lrc) {
                     return Some(inherit_translations(lyrics, fallback));
                 }
-                if !upgrading && !lyrics.lrc.trim().is_empty() {
-                    fallback = Some(lyrics);
-                }
+                fallback.get_or_insert(lyrics);
             }
         }
         fallback
@@ -317,16 +329,20 @@ impl Aggregator {
         }
         // Reuse a matched ID from playback. Qishui search can fan out to several share pages.
         let queued = self.queue_sources.lock().unwrap().get(&track.key())
-            .and_then(|hits| lyric_match(track, hits, src, true)).cloned();
+            .and_then(|hits| metadata_match(track, hits, src, true)).cloned();
         if let Some(candidate) = queued {
             return self.scripts.get_lyric(src, &candidate).await.ok();
         }
         if src == "qishui" {
             return None;
         }
-        let q = format!("{} {artist}", track.title);
+        let q = if artist.is_empty() || artist == "未知歌手" {
+            track.title.clone()
+        } else {
+            format!("{} {artist}", track.title)
+        };
         let hits = self.scripts.search(src, &q, 5).await.ok()?;
-        let best = lyric_match(track, &hits, src, upgrading)?;
+        let best = metadata_match(track, &hits, src, upgrading)?;
         self.scripts.get_lyric(src, best).await.ok()
     }
 
@@ -353,11 +369,8 @@ impl Aggregator {
             Some(track)
         });
         let updated: Vec<_> = stream::iter(songs).map(|mut track| async move {
-            if track.cover_url.is_none() {
-                let q = format!("{} {}", track.title, track.artist);
-                if let Ok(hits) = self.scripts.search("apple", &q, 1).await {
-                    track.cover_url = hits.into_iter().next().and_then(|h| h.cover_url);
-                }
+            if track.cover_url.as_deref().is_none_or(|url| url.trim().is_empty()) {
+                track.cover_url = self.find_cover(&track).await.map(|(url, _)| url);
             }
             track
         }).buffer_unordered(3).collect().await;
@@ -439,7 +452,17 @@ impl Aggregator {
     }
 }
 
-fn lyric_match<'a>(track: &Track, hits: &'a [Track], src: &str, exact: bool) -> Option<&'a Track> {
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0xff, 0xd8, 0xff, ..] => Some("jpg"),
+        b if b.starts_with(b"\x89PNG\r\n\x1a\n") => Some("png"),
+        b if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") => Some("webp"),
+        b if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") => Some("gif"),
+        _ => None,
+    }
+}
+
+fn metadata_match<'a>(track: &Track, hits: &'a [Track], src: &str, exact: bool) -> Option<&'a Track> {
     // A fuzzy catalog hit can fill a gap but must not displace known lyrics.
     let identity = exact.then(|| (normalize_core_title(&track.title), normalize_text(primary_artist(&track.artist))));
     let logged = HashSet::new();
@@ -453,6 +476,17 @@ fn lyric_match<'a>(track: &Track, hits: &'a [Track], src: &str, exact: bool) -> 
         let score = score_candidate(track, c, &logged);
         (score >= 55).then_some((score, c))
     }).max_by_key(|(score, _)| *score).map(|(_, c)| c)
+}
+
+// Plain text and metadata-only responses cannot replace a usable synchronized lyric.
+fn has_synced_line(lrc: &str) -> bool {
+    lrc.lines().any(|row| {
+        let Some((stamp, text)) = row.trim_start_matches(['\u{feff}', ' ', '\t']).strip_prefix('[')
+            .and_then(|row| row.split_once(']')) else { return false };
+        let Some((start, rest)) = stamp.split_once([':', ',']) else { return false };
+        start.parse::<u32>().is_ok() && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && !text.trim().is_empty()
+    })
 }
 
 fn word_synced(lrc: &str) -> bool {

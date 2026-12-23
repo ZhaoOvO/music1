@@ -172,6 +172,24 @@ pub struct OutputStatus {
     pub using_fallback: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Normalization {
+    #[default]
+    Off,
+    Estimate,
+    Track,
+    Album,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct GainStatus {
+    pub mode: Normalization,
+    pub db: f32,
+    pub limited: bool,
+    pub missing: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlayerStatus {
     pub current_track: Option<Track>,
@@ -192,6 +210,14 @@ pub struct PlayerStatus {
     pub bitrate_kbps: Option<u32>,
     pub sample_rate_hz: Option<u32>,
     pub bit_depth: Option<u8>,
+    #[serde(skip_deserializing)]
+    pub channels: Option<u16>,
+    #[serde(skip_deserializing)]
+    pub decoded_rate_hz: Option<u32>,
+    #[serde(skip_deserializing)]
+    pub gain: GainStatus,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub loop_range: Option<[f64; 2]>,
     #[serde(skip_deserializing)]
     pub output: OutputStatus,
     #[serde(skip_deserializing)]

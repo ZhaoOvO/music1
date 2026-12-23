@@ -202,11 +202,29 @@ export function sungPosition(words: SungWord[], ms: number) {
   return ms >= word.end ? i + 1 : i + (ms - word.ms) / (word.end - word.ms);
 }
 
-export function lyricPosition(seconds: number, elapsed: number, playing: boolean, advance: number, horizon: number) {
-  // Re-anchor at every player sample. Bound extrapolation if playback stalls or IPC stops.
-  return seconds * 1000 + advance + (playing ? Math.max(0, Math.min(elapsed, horizon)) : 0);
+interface Anchor { ms: number; at: number; advancing: boolean }
+
+export function lyricAnchor(previous: Anchor | undefined, seconds: number, advancing: boolean, at: number): Anchor {
+  let ms = seconds * 1000;
+  if (previous?.advancing && advancing) {
+    const predicted = previous.ms + at - previous.at;
+    // Smooth render-period jitter, but never ease a seek or a pause across several words.
+    if (Math.abs(predicted - ms) < 40) ms += (predicted - ms) * 0.75;
+  }
+  return { ms, at, advancing };
+}
+
+export function lyricPosition(anchor: Anchor, now: number, advance: number) {
+  // Do not keep singing through a stalled IPC call.
+  return anchor.ms + advance + (anchor.advancing ? Math.min(160, Math.max(0, now - anchor.at)) : 0);
 }
 
 export function seekSeconds(line: LyricLine, advanceMs: number): number {
   return Math.max(0, (line.ms - advanceMs) / 1000);
+}
+
+export function verseRange(lines: LyricLine[], from: number, to: number, advance: number, duration: number): [number, number] {
+  const last = Math.max(from, to);
+  const end = lines[last].end ?? lines[last + 1]?.ms;
+  return [seekSeconds(lines[Math.min(from, to)], advance), end === undefined ? duration : Math.min(duration, (end - advance) / 1000)];
 }

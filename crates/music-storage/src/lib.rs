@@ -34,6 +34,18 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 
 pub const ALIST_SCAN_KEY: &str = "alist_scan_v1";
 
+#[cfg(any(windows, target_os = "android"))]
+pub const ARTWORK_PREFIX: &str = "http://musicart.localhost/";
+#[cfg(not(any(windows, target_os = "android")))]
+pub const ARTWORK_PREFIX: &str = "musicart://localhost/";
+
+#[derive(Default)]
+pub struct Artwork {
+    pub manual: Option<String>,
+    pub automatic: Option<String>,
+    pub original: Option<String>,
+}
+
 pub fn alist_source(cfg: &AppConfig) -> u64 {
     let mut hash = DefaultHasher::new();
     (
@@ -196,6 +208,15 @@ impl Storage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS artwork_cache (
+                track_key TEXT PRIMARY KEY,
+                manual TEXT,
+                automatic TEXT,
+                original TEXT
+            );
+            CREATE INDEX IF NOT EXISTS manual_artwork ON artwork_cache(manual);
+            CREATE INDEX IF NOT EXISTS automatic_artwork ON artwork_cache(automatic);
             ",
         )?;
 
@@ -293,6 +314,7 @@ impl Storage {
             || (cfg.alist_mode != "external" && old_dir.trim() != cfg.alist_dir.trim())
         {
             tx.execute("DELETE FROM alist_tracks WHERE source_kind = 'alist'", [])?;
+            tx.execute("DELETE FROM artwork_cache WHERE track_key GLOB 'alist:*'", [])?;
             tx.execute("DELETE FROM settings WHERE key = ?1", [ALIST_SCAN_KEY])?;
         }
         if !cfg.cache_dir.is_empty() {
@@ -311,6 +333,52 @@ impl Storage {
         let mut stmt = conn.prepare("SELECT path FROM cache_roots")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn artwork(&self, key: &str) -> Result<Artwork> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT manual, automatic, original FROM artwork_cache WHERE track_key = ?1", [key],
+            |r| Ok(Artwork { manual: r.get(0)?, automatic: r.get(1)?, original: r.get(2)? }),
+        ).optional()?.unwrap_or_default())
+    }
+
+    pub fn save_artwork(&self, key: &str, art: &Artwork) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO artwork_cache(track_key, manual, automatic, original) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(track_key) DO UPDATE SET manual=excluded.manual,
+             automatic=excluded.automatic, original=excluded.original",
+            params![key, art.manual, art.automatic, art.original],
+        )?;
+        Ok(())
+    }
+
+    pub fn uses_artwork(&self, url: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM artwork_cache WHERE manual=?1 OR automatic=?1)",
+            [url], |r| r.get(0),
+        )?)
+    }
+
+    // Resolve a whole page or queue together; never open the audio files while listing songs.
+    pub fn apply_artwork(&self, tracks: &mut [Track]) -> Result<()> {
+        if tracks.is_empty() { return Ok(()); }
+        let keys = serde_json::to_string(&tracks.iter().map(Track::key).collect::<Vec<_>>())?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT t.key, COALESCE(a.manual, a.automatic, a.original)
+             FROM json_each(?1) t JOIN artwork_cache a ON t.value=a.track_key",
+        )?;
+        let mut rows = stmt.query([keys])?;
+        while let Some(row) = rows.next()? {
+            let track = &mut tracks[row.get::<_, usize>(0)?];
+            if let Some(url) = row.get::<_, Option<String>>(1)? {
+                track.cover_url = Some(url);
+            } else if track.cover_url.as_deref().is_some_and(|url| url.starts_with(ARTWORK_PREFIX)) {
+                track.cover_url = None;
+            }
+        }
+        Ok(())
     }
 
     // --- Platform VIP Cookies (Windows Credential Manager + fallback) ---
@@ -472,9 +540,10 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, p.description,
-                    COALESCE(p.cover_url, (SELECT json_extract(track_json, '$.cover_url')
-                       FROM playlist_tracks WHERE playlist_id = p.id
-                       AND json_extract(track_json, '$.cover_url') IS NOT NULL ORDER BY position LIMIT 1)),
+                    COALESCE(p.cover_url, (SELECT COALESCE(a.manual, a.automatic, a.original,
+                         CASE WHEN a.track_key IS NULL THEN json_extract(track_json, '$.cover_url') END) AS image
+                       FROM playlist_tracks pt LEFT JOIN artwork_cache a ON pt.track_key=a.track_key
+                       WHERE playlist_id=p.id AND image IS NOT NULL ORDER BY position LIMIT 1)),
                     (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id)
              FROM playlists p ORDER BY p.created_at ASC",
         )?;
@@ -527,6 +596,9 @@ impl Storage {
             let t: Track = serde_json::from_str(&raw?)?;
             pl.tracks.push(t);
         }
+        drop(stmt);
+        drop(conn);
+        self.apply_artwork(&mut pl.tracks)?;
         pl.track_count = pl.tracks.len();
         if pl.cover_url.is_none() {
             pl.cover_url = pl.tracks.iter().find_map(|t| t.cover_url.clone());
@@ -739,8 +811,10 @@ impl Storage {
     pub fn list_offline_cache(&self) -> Result<Vec<CachedEntry>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT track_key, track_json, file_path, ext, size_bytes, lrc, trans_lrc, pinned
-             FROM offline_cache ORDER BY last_played_at DESC",
+            "SELECT c.track_key, c.track_json, c.file_path, c.ext, c.size_bytes, c.lrc, c.trans_lrc, c.pinned,
+                    COALESCE(a.manual, a.automatic, a.original,
+                      CASE WHEN a.track_key IS NULL THEN json_extract(c.track_json, '$.cover_url') END)
+             FROM offline_cache c LEFT JOIN artwork_cache a ON c.track_key=a.track_key ORDER BY last_played_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -752,17 +826,20 @@ impl Storage {
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         drop(conn);
         let mut out = Vec::with_capacity(rows.len());
-        for (track_key, raw, file_path, ext, size_bytes, lrc, trans_lrc, pinned) in rows {
+        for (track_key, raw, file_path, ext, size_bytes, lrc, trans_lrc, pinned, cover_url) in rows {
             if Path::new(&file_path).exists() {
+                let mut track: Track = serde_json::from_str(&raw)?;
+                track.cover_url = cover_url;
                 out.push(CachedEntry {
                     track_key,
-                    track: serde_json::from_str(&raw)?,
+                    track,
                     file_path,
                     ext,
                     size_bytes,
@@ -834,6 +911,15 @@ impl Storage {
         let count = Self::index_tracks(&tx, "local", tracks, None)?;
         tx.commit()?;
         Ok(count)
+    }
+
+    pub fn fill_indexed_cover(&self, track: &Track, url: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE alist_tracks SET cover_url = ?1 WHERE path = ?2 AND source_kind = ?3
+             AND title = ?4 AND artist = ?5 AND album = ?6 AND COALESCE(trim(cover_url), '') = ''",
+            params![url, track.id, track.source, track.title, track.artist, track.album],
+        )?;
+        Ok(())
     }
 
     pub fn is_local_indexed(&self, path: &str) -> Result<bool> {
@@ -959,8 +1045,9 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "WITH sample AS (SELECT path FROM alist_tracks ORDER BY scraped DESC, title, path LIMIT 100)
-             SELECT path, source_kind, title, artist, album, ext, size_bytes, duration_sec, cover_url, scraped
-             FROM alist_tracks WHERE path IN (
+             SELECT path, source_kind, title, artist, album, ext, size_bytes, duration_sec,
+                    COALESCE(a.manual, a.automatic, cover_url), scraped
+             FROM alist_tracks LEFT JOIN artwork_cache a ON a.track_key=source_kind || ':' || path WHERE path IN (
                  SELECT path FROM sample
                  UNION ALL SELECT substr(track_key, 7) FROM playlist_tracks
                    WHERE playlist_id = 'favorites' AND substr(track_key, 1, 6) IN ('local:', 'alist:')
@@ -985,8 +1072,9 @@ impl Storage {
         pattern.push('%');
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            r"SELECT path, source_kind, title, artist, album, ext, size_bytes, duration_sec, cover_url, scraped
-              FROM alist_tracks
+            r"SELECT path, source_kind, title, artist, album, ext, size_bytes, duration_sec,
+                     COALESCE(a.manual, a.automatic, cover_url), scraped
+              FROM alist_tracks LEFT JOIN artwork_cache a ON a.track_key=source_kind || ':' || path
               WHERE ?1 = '%%' OR title LIKE ?1 ESCAPE '\' OR artist LIKE ?1 ESCAPE '\'
                  OR album LIKE ?1 ESCAPE '\' OR path LIKE ?1 ESCAPE '\'
                  OR (?3 AND ((title || ' ' || artist) LIKE ?1 ESCAPE '\' OR (artist || ' ' || title) LIKE ?1 ESCAPE '\'))

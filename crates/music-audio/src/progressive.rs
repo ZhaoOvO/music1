@@ -1,6 +1,6 @@
 use super::{decoder, output::DirectOptions, properties, AudioBytes, AudioError, AudioInput, PlaybackFile, Prepared, Result, SourceData, GIB};
 use lofty::probe::Probe;
-use music_model::{PlayerStatus, Quality, StreamSource};
+use music_model::{Normalization, Quality, StreamSource};
 use reqwest::{header, Client, RequestBuilder, Response, StatusCode};
 use rodio::{source::SeekError, ChannelCount, SampleRate, Source};
 use std::fs::File;
@@ -90,7 +90,7 @@ struct Ranges {
     len: u64,
     blocks: Mutex<Blocks>,
     changed: Condvar,
-    failure: OnceLock<String>,
+    failure: Arc<OnceLock<String>>,
 }
 
 impl Ranges {
@@ -103,7 +103,7 @@ impl Ranges {
                 closed: false,
             }),
             changed: Condvar::new(),
-            failure: OnceLock::new(),
+            failure: Arc::default(),
         }
     }
 
@@ -270,13 +270,14 @@ impl Transfer {
         self,
         path: &Path,
         quality: Quality,
-        normalize: bool,
+        normalize: Normalization,
         direct: DirectOptions,
     ) -> Result<(Playback, Prepared, JoinHandle<Result<()>>)> {
         let input = Input { path: path.to_owned(), ranges: Some(self.guard.ranges.clone()), memory: None };
         let (mut playback, audio) = tokio::task::spawn_blocking(move || {
             input.prepare(Some(quality), normalize, &direct)
         }).await.map_err(io::Error::other)??;
+        let _ = playback.clock.next.network.set(self.guard.ranges.failure.clone());
         playback.guard = Some(self.guard);
         Ok((playback, audio, self.task))
     }
@@ -318,7 +319,7 @@ impl Input {
         decoder::decode(&self.path, len, || self.open(false))
     }
 
-    pub fn prepare(&self, hint: Option<Quality>, normalize: bool, direct: &DirectOptions) -> Result<(Playback, Prepared)> {
+    pub fn prepare(&self, hint: Option<Quality>, normalize: Normalization, direct: &DirectOptions) -> Result<(Playback, Prepared)> {
         let status = |info| properties(
             &self.path, info, hint, self.open(true).ok().map(Probe::new), self.ranges.as_ref().map(|r| r.len),
         );
@@ -341,7 +342,9 @@ impl Input {
                                 Duration::try_from_secs_f64(n as f64 / f64::from(spec.sample_rate)).ok()
                             }),
                         };
-                        let status = status(super::AudioInfo { rate: spec.sample_rate, depth: Some(bits), duration: format.duration });
+                        let mut status = status(super::AudioInfo { rate: spec.sample_rate, depth: Some(bits), duration: format.duration });
+                        status.channels = Some(spec.channels);
+                        status.decoded_rate_hz = Some(spec.sample_rate);
                         let clock = Arc::new(Clock::default());
                         let track = super::direct::Track::new(decoder, clock.clone())?;
                         let audio = Prepared { decoder: SourceData::Direct(track), gain: 1.0, status };
@@ -359,9 +362,38 @@ impl Input {
                 }
             }
         }
-        let decoder = self.decode()?;
-        let status = status((&decoder).into());
-        Playback::local(decoder, status, normalize)
+        let mut decoder = self.decode()?;
+        let mut status = status((&decoder).into());
+        let format = Format {
+            channels: decoder.source.channels(),
+            rate: decoder.source.sample_rate(),
+            duration: decoder.source.total_duration(),
+        };
+        // Keep complete frames and reuse the validated prefix instead of decoding twice.
+        let channels = usize::from(format.channels.get());
+        let estimate = normalize == Normalization::Estimate;
+        let frames = (format.rate.get() as usize / if estimate { 2 } else { 20 }).clamp(1, 65536 / channels);
+        let count = frames * channels;
+        let mut samples = Vec::with_capacity(count);
+        samples.extend(decoder.source.by_ref().take(count));
+        if let Some(error) = decoder.failure.get() {
+            return Err(AudioError::Rejected(error.clone()));
+        }
+        if samples.is_empty() {
+            return Err(AudioError::Rejected("音频内容为空".into()));
+        }
+        status.channels = Some(format.channels.get());
+        status.decoded_rate_hz = Some(format.rate.get());
+        status.gain.mode = normalize;
+        let gain = match normalize {
+            Normalization::Off => 1.0,
+            Normalization::Estimate => super::sample_gain(samples.iter().copied()),
+            Normalization::Track | Normalization::Album => super::gain::replay(self.open(true).ok(), &mut status.gain),
+        };
+        status.gain.db = 20.0 * gain.log10();
+        let pcm = format.source(samples, Duration::ZERO, move || Ok(decoder))?;
+        let clock = pcm.clock.clone();
+        Ok((Playback { guard: None, format, clock }, Prepared { decoder: SourceData::Mixed(pcm), gain, status }))
     }
 }
 
@@ -372,30 +404,6 @@ pub(super) struct Playback {
 }
 
 impl Playback {
-    pub(super) fn local(mut decoder: decoder::Decoded, status: PlayerStatus, normalize: bool) -> Result<(Self, Prepared)> {
-        let format = Format {
-            channels: decoder.source.channels(),
-            rate: decoder.source.sample_rate(),
-            duration: decoder.source.total_duration(),
-        };
-        // Keep complete frames and reuse the validated prefix instead of decoding twice.
-        let channels = usize::from(format.channels.get());
-        let frames = (format.rate.get() as usize / if normalize { 2 } else { 20 }).clamp(1, 65536 / channels);
-        let count = frames * channels;
-        let mut samples = Vec::with_capacity(count);
-        samples.extend(decoder.source.by_ref().take(count));
-        if let Some(error) = decoder.failure.get() {
-            return Err(AudioError::Rejected(error.clone()));
-        }
-        if samples.is_empty() {
-            return Err(AudioError::Rejected("音频内容为空".into()));
-        }
-        let gain = if normalize { super::sample_gain(samples.iter().copied()) } else { 1.0 };
-        let pcm = format.source(samples, Duration::ZERO, move || Ok(decoder))?;
-        let clock = pcm.clock.clone();
-        Ok((Self { guard: None, format, clock }, Prepared { decoder: SourceData::Mixed(pcm), gain, status }))
-    }
-
     pub(super) fn failure(&self) -> Option<&String> {
         self.guard.as_ref().and_then(|g| g.ranges.failure.get()).or_else(|| self.clock.failure.get())
     }
@@ -412,10 +420,13 @@ impl Playback {
         let input = Input {
             path: path.to_owned(), memory, ranges: self.guard.as_ref().map(|g| g.ranges.clone()),
         };
-        self.format.source(Vec::new(), self.clock.position(), move || input.decode())
+        let pcm = self.format.source(Vec::new(), self.clock.position(), move || input.decode())?;
+        if let Some(guard) = &self.guard { let _ = pcm.clock.next.network.set(guard.ranges.failure.clone()); }
+        Ok(pcm)
     }
 
     pub fn replace(&mut self, mut next: Playback) {
+        if let Some(guard) = &self.guard { let _ = next.clock.next.network.set(guard.ranges.failure.clone()); }
         next.guard = self.guard.take();
         *self = next;
     }
@@ -424,10 +435,15 @@ impl Playback {
 // Each output has its own clock: a retiring decoder must not update its replacement.
 #[derive(Default)]
 pub(super) struct Clock {
+    pub(super) repeat: super::repeat::Range,
+    pub(super) next: super::gapless::Gate,
+    pub(super) visualizer: super::visualizer::Tap,
     pub position: AtomicU64,
     requested: AtomicU64,
     pub seek_from: AtomicU64,
     pub seek_to: AtomicU64,
+    // A fresh output buffer cannot contain samples from before this seek or resume.
+    pub audible_from: AtomicU64,
     pub serial: AtomicU64,
     pub buffering: AtomicBool,
     pub failure: OnceLock<String>,
@@ -501,6 +517,8 @@ impl Format {
             position: AtomicU64::new(pos.as_nanos() as u64),
             seek_from: AtomicU64::new(pos.as_nanos() as u64),
             seek_to: AtomicU64::new(pos.as_nanos() as u64),
+            audible_from: AtomicU64::new(pos.as_nanos() as u64),
+            buffering: AtomicBool::new(initial.is_empty()),
             ..Default::default()
         });
         let worker = clock.clone();
@@ -585,7 +603,10 @@ impl Iterator for Pcm {
             if next.samples.is_empty() {
                 return None;
             }
-            self.clock.buffering.store(false, Relaxed);
+            if self.clock.buffering.load(Relaxed) {
+                self.clock.audible_from.store(self.clock.position.load(Relaxed), Relaxed);
+                self.clock.buffering.store(false, Release);
+            }
             let old = std::mem::replace(&mut self.packet, next);
             if old.samples.capacity() != 0 {
                 let _ = self.free.try_send(old);

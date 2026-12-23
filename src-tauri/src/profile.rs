@@ -1,5 +1,5 @@
 use super::{AppState, CmdResult};
-use music_model::Track;
+use music_model::{Normalization, Track};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -49,9 +49,20 @@ impl Preferences {
     }
 
     pub fn apply_audio(&self, audio: &music_audio::AudioEngine) {
-        audio.set_normalization(self.options.get("normalize") == Some(&1));
+        audio.set_normalization(match self.options.get("normalize") {
+            Some(1) => Normalization::Estimate,
+            Some(2) => Normalization::Track,
+            Some(3) => Normalization::Album,
+            _ => Normalization::Off,
+        });
         audio.set_fade(self.options.get("fade") == Some(&1));
+        audio.set_gapless(self.auto_next() && self.options.get("gapless") != Some(&0));
         audio.set_memory_playback(self.options.get("memoryPlayback") == Some(&1));
+        for (key, &ms) in &self.options {
+            if let Some(endpoint) = key.strip_prefix("outputDelay.") {
+                audio.set_lyric_delay(endpoint, ms);
+            }
+        }
     }
 
     pub fn software_rendering(&self) -> bool {
@@ -192,10 +203,19 @@ pub fn set_preference(
     key: String,
     value: i32,
 ) -> CmdResult<()> {
+    let endpoint = key.strip_prefix("outputDelay.");
+    if endpoint.is_some_and(|id| id.is_empty() || !(-2000..=2000).contains(&value)) {
+        return Err("请选择输出设备，歌词延迟范围为 −2000 至 2000 毫秒".into());
+    }
+    if key == "normalize" && !(0..=3).contains(&value) {
+        return Err("无效的音量平衡模式".into());
+    }
     state.profile.update(|prefs| {
         prefs.options.insert(key.clone(), value);
     })?;
-    if matches!(key.as_str(), "normalize" | "fade" | "memoryPlayback") {
+    if let Some(endpoint) = endpoint {
+        state.agg.audio.set_lyric_delay(endpoint, value);
+    } else if matches!(key.as_str(), "normalize" | "fade" | "memoryPlayback" | "gapless" | "autoNext") {
         state.profile.prefs.lock().unwrap().apply_audio(&state.agg.audio);
     }
     app.emit("preference-changed", (key, value))

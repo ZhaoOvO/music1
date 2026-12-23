@@ -76,8 +76,9 @@ export const api = {
 
   getPlayerStatus: () => call<PlayerStatus>("get_player_status", {}, emptyPlayer),
   playerProgress: () => call<[number, number | null]>("player_progress"),
+  setLoop: (key: string, range: [number, number] | null) => call<PlayerStatus>("set_loop_range", { key, range }),
 
-  lyricClock: () => call<[number, boolean]>("lyric_clock"),
+  lyricClock: () => call<[seconds: number, playing: boolean, advancing: boolean]>("lyric_clock"),
   getLyrics: (track: Track) =>
     call<[LyricBundle, boolean]>("get_lyrics", { track }, [{ lrc: "", trans_lrc: null, roma_lrc: null }, false]),
   bindLyrics: (key: string, lrc: string) => call<void>("bind_lyrics", { key, lrc }),

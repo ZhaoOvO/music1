@@ -13,6 +13,23 @@ use std::time::Duration;
 
 const KEY: &str = "output_device";
 
+#[derive(Default)]
+pub(super) struct LyricDelays {
+    pcm: std::collections::HashMap<String, i32>,
+    asio: std::collections::HashMap<String, i32>,
+}
+
+impl SharedState {
+    pub(super) fn lyric_delay(&self) -> f64 {
+        let route = &self.status.output;
+        let ms = match &route.dsd_driver {
+            Some(driver) => self.lyric_delays.asio.get(driver),
+            None => route.active.as_ref().and_then(|id| self.lyric_delays.pcm.get(id)),
+        };
+        f64::from(ms.copied().unwrap_or_default()) / 1000.0
+    }
+}
+
 const BUFFER_MS: [u32; 8] = [10, 20, 30, 50, 100, 200, 500, 1000];
 
 #[derive(Clone, Copy)]
@@ -139,6 +156,19 @@ fn custom_config(
 }
 
 impl AudioEngine {
+    pub fn set_lyric_delay(&self, endpoint: &str, ms: i32) {
+        let mut st = self.state.lock().unwrap();
+        let (map, id) = match endpoint.strip_prefix("asio.") {
+            Some(driver) => (&mut st.lyric_delays.asio, driver),
+            None => (&mut st.lyric_delays.pcm, endpoint),
+        };
+        if ms == 0 || !(-2000..=2000).contains(&ms) {
+            map.remove(id);
+        } else if map.get(id) != Some(&ms) {
+            map.insert(id.to_owned(), ms);
+        }
+    }
+
     pub fn output_devices() -> Result<Vec<OutputDevice>> {
         let host = cpal::default_host();
         let default = default_id();
@@ -384,7 +414,7 @@ impl Route {
             SourceData::Mixed(pcm) => {
                 let next = self.prepare_playback(playback.signal())?;
                 let device = next.as_ref().or(self.active.as_ref()).unwrap();
-                let player = effects.player(device.mixer(), pcm.amplify(gain), duration, Some(playback.clock.clone()));
+                let player = effects.player(device.mixer(), pcm.amplify(gain), duration, playback.clock.clone());
                 Ok((Sink::Mixed(player), next))
             }
             #[cfg(windows)]
@@ -500,7 +530,8 @@ impl Route {
             let enabling = (pref.direct.bit_perfect && (!self.direct.bit_perfect || preferred != self.preferred))
                 || (driver_changed && pref.direct.dsd_driver.is_some());
             let (signal, playing, rebuild, direct) = {
-                let st = state.lock().unwrap();
+                let mut st = state.lock().unwrap();
+                st.reset_transition();
                 if (enabling && st.status.playing) || (st.status.loading && (enabling || self.direct != pref.direct)) {
                     return Err(AudioError::Rejected("请先暂停播放，再切换直通输出".into()));
                 }
@@ -523,7 +554,7 @@ impl Route {
                     SourceData::Mixed(pcm) => {
                         let device = Device::open(preferred.as_ref(), &pref.mode, Some(playback.signal()))?;
                         let player = effects.player(device.mixer(), pcm.amplify(audio.gain),
-                            audio.status.duration_sec, Some(playback.clock.clone()));
+                            audio.status.duration_sec, playback.clock.clone());
                         (Sink::Mixed(player), Some(device))
                     }
                 };
@@ -536,10 +567,14 @@ impl Route {
                 st.sink.take().unwrap().stop();
                 st.file.as_mut().unwrap().progressive.as_mut().unwrap().replace(playback);
                 st.gain = audio.gain;
+                st.status.gain = audio.status.gain;
+                st.status.channels = audio.status.channels;
+                st.status.decoded_rate_hz = audio.status.decoded_rate_hz;
                 st.status.direct = !matches!(sink, Sink::Mixed(_));
                 sink.set_volume(st.status.volume);
                 if st.status.playing { sink.play(); }
                 st.sink = Some(Arc::new(sink));
+                st.reset_transition();
                 self.active = next;
             } else if direct && playing {
                 // Changing the other format's preference does not restart a direct stream.
@@ -584,7 +619,13 @@ impl Route {
             let mut st = state.lock().unwrap();
             if st.sink.is_none() || (!st.status.playing && matches!(self.mode, Mode::Exclusive)) {
                 if st.status.output.format.is_some() {
-                    st.status.output = OutputStatus::default();
+                    // Pausing releases exclusive ownership, not the device's lyric calibration.
+                    let mut inactive = OutputStatus::default();
+                    if st.sink.is_some() {
+                        inactive.active = st.status.output.active.take();
+                        inactive.dsd_driver = st.status.output.dsd_driver.take();
+                    }
+                    st.status.output = inactive;
                     st.changed();
                 }
                 drop(st);
@@ -677,7 +718,8 @@ impl Route {
         save: Option<&OutputPreference>,
     ) -> Result<()> {
         let current = {
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
+            st.reset_transition();
             st.sink.as_ref().zip(st.file.as_ref()).map(|(sink, file)| {
                 (
                     sink.clone(),
@@ -691,7 +733,7 @@ impl Route {
         let replacement = if let Some((old, decoder, gain, effects, duration)) = current {
             let pcm = decoder?;
             let clock = pcm.clock.clone();
-            let sink = effects.player(next.mixer(), pcm.amplify(gain), duration, Some(clock.clone()));
+            let sink = effects.player(next.mixer(), pcm.amplify(gain), duration, clock.clone());
             Some((old, sink, clock))
         } else {
             None
@@ -714,6 +756,7 @@ impl Route {
                     sink.play();
                 }
                 st.sink = Some(Arc::new(Sink::Mixed(sink)));
+                st.reset_transition();
                 st.changed();
                 drop(st);
                 self.active = Some(next);

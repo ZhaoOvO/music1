@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ButtonHTMLAttributes } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { availableMonitors, currentMonitor, getCurrentWindow, monitorFromPoint, PhysicalPosition, PhysicalSize, Window as TauriWindow } from "@tauri-apps/api/window";
 import {
   ChevronDown, ChevronLeft, ChevronRight, Copy, Disc3, FileUp, GripHorizontal, Languages, Loader2,
@@ -9,7 +10,10 @@ import {
 import { columns, layouts, type LyricClock, LyricColors, LyricStyleSettings, TimedText, useHighlight, Verse } from "./LyricStyle";
 import { heights, lyricBounds, widths } from "./lyricBounds";
 import { api } from "./api";
-import { activeLyric, lyricPosition, lyricWords, parseLyrics, seekSeconds } from "./lyricTiming";
+import { activeLyric, lyricAnchor, lyricPosition, lyricWords, parseLyrics, seekSeconds, verseRange } from "./lyricTiming";
+import { LyricTools } from "./LyricTools";
+import { Visualizer } from "./Visualizer";
+import { Artwork } from "./Artwork";
 import type { LyricLine } from "./lyricTiming";
 import { lyricChannel as channel, profile, usePreference } from "./preferences";
 import { nativeMenu } from "./ContextMenu";
@@ -81,44 +85,79 @@ function Tool({ title, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { t
   return <button type="button" className="icon-btn" title={title} aria-label={title} {...props} />;
 }
 
-export function useLyricClock({ lines, key }: Pick<Lyrics, "lines" | "key">, seconds: number, playing: boolean, desktop = false) {
-  const [advance, setAdvance] = usePreference(`lyrics.advance.${key}`, 0, -10000, 10000);
-  const [active, setActive] = useState(() => activeLyric(lines, seconds, advance));
+export function useLyricClock({ lines, key }: Pick<Lyrics, "lines" | "key">, desktop = false, previewAdvance?: number) {
+  const [savedAdvance, setAdvance] = usePreference(`lyrics.advance.${key}`, 0, -10000, 10000);
+  const advance = previewAdvance ?? savedAdvance;
+  const [active, setActive] = useState(-1);
+  const [playing, setPlaying] = useState(false);
   const clock = useMemo<LyricClock>(() => ({ ms: 0, listeners: new Set() }), []);
-  const sampled = useMemo(() => performance.now(), [seconds, playing, key]);
   useLayoutEffect(() => {
-    if (!lines.length) {
-      setActive(-1);
-      return;
-    }
-    const horizon = desktop ? 200 : 650;
-    let frame = 0, index: number | undefined;
+    if (!lines.length) setActive(-1);
+    if (!isTauri() || (!lines.length && !desktop)) return;
+    let frame = 0, timer = 0, revision = 0;
+    let index: number | undefined;
+    let anchor: ReturnType<typeof lyricAnchor> | undefined;
     function tick(now: number) {
-      const elapsed = now - sampled;
-      clock.ms = lyricPosition(seconds, elapsed, playing, advance, horizon);
-      if (index === undefined || lines[index + 1]?.ms <= clock.ms) {
+      if (!anchor || !lines.length) return;
+      clock.ms = lyricPosition(anchor, now, advance);
+      if (index === undefined || lines[index + 1]?.ms <= clock.ms || lines[index]?.ms > clock.ms) {
         index = activeLyric(lines, clock.ms / 1000, 0);
         setActive(index);
       }
       for (const paint of clock.listeners) paint(clock.ms);
-      if (playing && elapsed < horizon) frame = requestAnimationFrame(tick);
+      if (anchor.advancing && now - anchor.at < 160) frame = requestAnimationFrame(tick);
     }
-    tick(performance.now());
-    return () => cancelAnimationFrame(frame);
-  }, [lines, clock, sampled, seconds, playing, advance, desktop]);
-  return { active, clock, advance, setAdvance };
+    function stop() {
+      revision++;
+      window.clearTimeout(timer);
+      cancelAnimationFrame(frame);
+    }
+    async function sample() {
+      const id = revision;
+      const start = performance.now();
+      let delay = 500;
+      try {
+        const [seconds, running, advancing] = await api.lyricClock();
+        if (id !== revision) return;
+        const now = performance.now();
+        anchor = lyricAnchor(anchor, seconds, advancing, (start + now) / 2);
+        setPlaying(running);
+        cancelAnimationFrame(frame);
+        tick(now);
+        if (running && lines.length) delay = 80;
+      } catch (error) {
+        if (id !== revision) return;
+        window.dispatchEvent(new CustomEvent("preference-error", { detail: `歌词同步失败：${error}` }));
+      }
+      timer = window.setTimeout(sample, delay);
+    }
+    function sync() {
+      stop();
+      anchor = undefined;
+      if (!document.hidden) void sample();
+    }
+    const subscription = listen("lyric-sync", sync);
+    document.addEventListener("visibilitychange", sync);
+    sync();
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", sync);
+      subscription.then(off => off());
+    };
+  }, [lines, key, clock, advance, desktop]);
+  return { active, clock, advance, setAdvance, playing };
 }
 
-function useLyricDisplay(lyrics: Lyrics, seconds: number, playing: boolean, desktop = false, vertical = false) {
+function useLyricDisplay(lyrics: Lyrics, timing: ReturnType<typeof useLyricClock>, desktop = false, vertical = false) {
   const min = desktop ? 20 : 16;
   const max = desktop ? 46 : 32;
   const [size, setSize] = usePreference(vertical ? "lyrics.vSize" : desktop ? "lyrics.size" : "lyrics.stageSize", vertical ? 26 : desktop ? 34 : 20, min, max);
   const highlight = useHighlight(vertical);
   const [mode, setMode] = usePreference(vertical ? "lyrics.vPreview" : "lyrics.preview", vertical ? 3 : 1, 0, layouts.length - 1);
   const [translation, setTranslation] = usePreference("lyrics.translation", 1, 0, 1);
-  const { active, clock, advance, setAdvance } = useLyricClock(lyrics, seconds, playing, desktop);
+  const { active, clock, advance, setAdvance } = timing;
   const translate = Boolean(translation && lyrics.translated);
-  const offset = `${advance > 0 ? "+" : ""}${(advance / 1000).toFixed(1)}s`;
+  const offset = `${advance > 0 ? "+" : ""}${advance % 100 ? `${advance}ms` : `${(advance / 1000).toFixed(1)}s`}`;
   const controls = (
     <div className="lyrics-tools">
       <Tool title="缩小字号" disabled={size <= min} onClick={() => setSize(Math.max(min, size - 2))}>A−</Tool>
@@ -133,8 +172,8 @@ function useLyricDisplay(lyrics: Lyrics, seconds: number, playing: boolean, desk
       </Tool>
       <Tool title="歌词延后 0.5 秒" disabled={!lyrics.lines.length || advance <= -10000}
         onClick={e => setAdvance(Math.max(-10000, advance - (e.shiftKey ? 100 : 500)))}><Minus size={15} /></Tool>
-      <Tool className="icon-btn lyrics-offset" title={`重置歌词时间（当前 ${offset}）`}
-        disabled={!advance} onClick={() => setAdvance(0)}>{offset}</Tool>
+      <Tool className="icon-btn lyrics-offset" title={advance ? `重置手动校时（当前 ${offset}）` : "已自动校时，按住 Shift 点击加减可微调 0.1 秒"}
+        disabled={!advance} onClick={() => setAdvance(0)}>{advance ? offset : "自动"}</Tool>
       <Tool title="歌词提前 0.5 秒" disabled={!lyrics.lines.length || advance >= 10000}
         onClick={e => setAdvance(Math.min(10000, advance + (e.shiftKey ? 100 : 500)))}><Plus size={15} /></Tool>
     </div>
@@ -150,8 +189,9 @@ function LyricMessage({ lyrics }: { lyrics: Lyrics }) {
   </div>;
 }
 
-const LyricList = memo(function LyricList({ lines, active, clock, duration, translate, advance, size }: {
+export const LyricList = memo(function LyricList({ lines, active, clock, duration, translate, advance, size, pick, first, range }: {
   lines: LyricLine[]; active: number; clock: LyricClock; duration: number; translate: boolean; advance: number; size: number;
+  pick?: (index: number) => void; first?: number; range?: [number, number];
 }) {
   const [karaoke] = usePreference("lyrics.karaoke", 1);
   const words = useMemo(() => karaoke && lines[active] && lyricWords(lines[active], lines[active + 1]?.ms, duration),
@@ -160,8 +200,8 @@ const LyricList = memo(function LyricList({ lines, active, clock, duration, tran
   const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState("");
   useLayoutEffect(() => {
-    if (!browsing) current.current?.scrollIntoView({ block: "center" });
-  }, [active, translate, browsing, lines, size]);
+    if (!browsing && !pick) current.current?.scrollIntoView({ block: "center" });
+  }, [active, translate, browsing, lines, size, !!pick]);
 
   async function seek(line: LyricLine) {
     setError("");
@@ -179,21 +219,27 @@ const LyricList = memo(function LyricList({ lines, active, clock, duration, tran
         ref={i === Math.max(0, active) ? current : null}
         aria-current={active === i ? "true" : undefined}
         aria-label={active !== i ? undefined : translate && line.translation ? `${line.text} ${line.translation}` : line.text}
-        onClick={() => seek(line)}>
+        data-selected={first === i || (range && seekSeconds(line, advance) >= range[0] && seekSeconds(line, advance) < range[1]) || undefined}
+        onClick={() => { if (pick) { pick(i); setBrowsing(false); } else void seek(line); }}>
         {active === i && words ? <TimedText clock={clock} words={words} text={line.text} /> : line.text}
         {translate && line.translation && <span className="lyric-translation">{line.translation}</span>}
       </button>)}
     </div>
     {error && <div role="alert" className="lyrics-float">跳转失败：{error}</div>}
-    {browsing && !error && <button className="lyrics-float" onClick={() => setBrowsing(false)}>回到当前歌词</button>}
+    {pick && <span role="status" className="lyrics-float range-instruction">{first === undefined ? "选择起始句" : "选择结束句，点同一句可单句循环"}</span>}
+    {browsing && !pick && !error && <button className="lyrics-float" onClick={() => setBrowsing(false)}>回到当前歌词</button>}
   </div>;
 });
 
-export function LyricsStage({ player, lyrics, onClose }: {
-  player: PlayerStatus; lyrics: Lyrics; onClose: () => void;
+export function LyricsStage({ player, lyrics, onClose, loop }: {
+  player: PlayerStatus; lyrics: Lyrics; onClose: () => void; loop: (range: [number, number] | null) => void;
 }) {
   const track = player.current_track;
-  const { active, clock, translate, advance, size, style, controls } = useLyricDisplay(lyrics, player.position_sec, player.playing);
+  const timing = useLyricClock(lyrics);
+  const [selecting, setSelecting] = useState(false);
+  const [first, setFirst] = useState<number>();
+  useEffect(() => { setFirst(undefined); setSelecting(false); }, [lyrics.lines, player.loop_range]);
+  const { active, clock, translate, advance, size, style, controls } = useLyricDisplay(lyrics, timing);
   const file = useRef<HTMLInputElement>(null);
   const [notice, setNotice] = useState("");
   async function bind(input?: File) {
@@ -212,13 +258,19 @@ export function LyricsStage({ player, lyrics, onClose }: {
     return () => window.clearTimeout(timer);
   }, [notice]);
   useEffect(() => {
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !document.querySelector("dialog[open]")) onClose(); };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
   }, [onClose]);
 
   return <section className="lyrics-stage" aria-label="同步歌词" style={style}>
+    <Visualizer player={player} />
     <div className="lyrics-stage-bar">
+      <button className="verse-repeat" disabled={!player.active_source || !player.duration_sec || !lyrics.lines.length || player.loading}
+        aria-pressed={selecting || !!player.loop_range} onClick={() => {
+          if (player.loop_range) loop(null);
+          else { setFirst(undefined); setSelecting(!selecting); }
+        }}>{player.loop_range ? "取消循环" : selecting ? "取消选句" : "选句循环"}</button>
       {controls}
       <Tool title="收起歌词" onClick={onClose}><ChevronDown size={20} /></Tool>
     </div>
@@ -227,11 +279,13 @@ export function LyricsStage({ player, lyrics, onClose }: {
         <Disc3 size={62} strokeWidth={1.5} />
         {track?.cover_url && <img key={track.cover_url} alt="" src={track.cover_url} referrerPolicy="no-referrer"
           onError={event => { event.currentTarget.hidden = true; }} />}
+        <Artwork track={track} />
       </div>
       <h2 title={track?.title}>{track?.title || "Music1"}</h2>
       <div title={track?.artist}>{track?.artist}</div>
       {player.active_source && <span className="gold-badge">{SOURCE_LABELS[player.active_source] || player.active_source}</span>}
       {track && <div className="lyric-actions">
+        <LyricTools key={lyrics.key} player={player} lyrics={lyrics} advance={advance} setAdvance={timing.setAdvance} />
         <input hidden type="file" accept=".lrc,.yrc,.krc,.qrc,.txt" ref={file} onChange={e => {
           const chosen = e.target.files?.[0];
           if (chosen) bind(chosen);
@@ -247,7 +301,13 @@ export function LyricsStage({ player, lyrics, onClose }: {
     </div>
     {lyrics.message ? <LyricMessage lyrics={lyrics} /> :
       <LyricList key={lyrics.key} lines={lyrics.lines} active={active} clock={clock} duration={player.duration_sec}
-        translate={translate} advance={advance} size={size} />}
+        translate={translate} advance={advance} size={size} range={player.loop_range} first={first}
+        pick={!selecting ? undefined : index => {
+          if (first === undefined) { setFirst(index); return; }
+          loop(verseRange(lyrics.lines, first, index, advance, player.duration_sec));
+          setFirst(undefined);
+          setSelecting(false);
+        }} />}
   </section>;
 }
 
@@ -349,16 +409,17 @@ export function DesktopLyricsSettings({ onError }: { onError: (message: string) 
   </div>;
 }
 
-function DesktopContent({ sheet, seconds, playing, error, setError }: {
-  sheet: DesktopSheet; seconds: number; playing: boolean; error: string; setError: (s: string) => void;
+function DesktopContent({ sheet, timing, error, setError }: {
+  sheet: DesktopSheet; timing: ReturnType<typeof useLyricClock>; error: string; setError: (s: string) => void;
 }) {
+  const { playing } = timing;
   const [busy, setBusy] = useState(false);
   const [, lock] = usePreference("lyrics.locked", 0);
   const [, show] = usePreference("lyrics.visible", 0);
   const [vertical, orient] = usePreference("lyrics.vertical", 0);
   const choices = vertical ? columns : layouts;
   const lyrics = { ...sheet, retry: () => channel?.postMessage("retry") };
-  const { active, clock, advance, controls, mode, setMode } = useLyricDisplay(lyrics, seconds, playing, true, !!vertical);
+  const { active, clock, advance, controls, mode, setMode } = useLyricDisplay(lyrics, timing, true, !!vertical);
   const line = sheet.lines[active];
   async function control(action: string, value?: number) {
     setBusy(true);
@@ -402,11 +463,11 @@ export function DesktopLyrics() {
   const [hidePaused] = usePreference("lyrics.hidePaused", 0);
   const [hideEmpty] = usePreference("lyrics.hideEmpty", 0);
   const [sheet, setSheet] = useState<DesktopSheet>();
-  const [[seconds, playing], setClock] = useState<[number, boolean]>([0, false]);
+  const timing = useLyricClock(sheet ?? { key: "", lines: empty }, !!visible);
   const [error, setError] = useState("");
   const win = getCurrentWindow();
   useDesktopPosition(!!visible, layout.prefix);
-  const hidden = !error && ((hidePaused && !playing) || (hideEmpty && !sheet?.lines.length));
+  const hidden = !error && ((hidePaused && !timing.playing) || (hideEmpty && !sheet?.lines.length));
   useEffect(() => {
     if (!visible || !channel) {
       win.hide().catch(e => setError(String(e)));
@@ -416,23 +477,7 @@ export function DesktopLyrics() {
     const receive = (e: MessageEvent<DesktopSheet>) => setSheet(e.data);
     channel.addEventListener("message", receive);
     channel.postMessage("ready");
-    let stopped = false;
-    let timer: number;
-    async function poll() {
-      let delay = 500;
-      try {
-        const clock = await api.lyricClock();
-        if (!stopped) setClock(prev => prev[0] === clock[0] && prev[1] === clock[1] ? prev : clock);
-        if (clock[1]) delay = 100;
-      } catch (e) { if (!stopped) setError(String(e)); }
-      if (!stopped) timer = window.setTimeout(poll, delay);
-    }
-    poll();
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-       channel?.removeEventListener("message", receive);
-    };
+    return () => channel?.removeEventListener("message", receive);
   }, [visible]);
   useEffect(() => {
     if (!visible) return;
@@ -477,7 +522,7 @@ export function DesktopLyrics() {
       { text: "桌面歌词设置", action: () => api.showMain(true).catch(e => setError(String(e))) },
       { text: "隐藏桌面歌词", action: () => show(0) },
     ]).catch(e => setError(String(e)))}>
-    {sheet ? <DesktopContent sheet={sheet} seconds={seconds} playing={playing} error={error} setError={setError} /> :
+    {sheet ? <DesktopContent sheet={sheet} timing={timing} error={error} setError={setError} /> :
       <div className="desktop-tools" data-tauri-drag-region>{error || "正在同步播放状态…"}<Tool title="隐藏桌面歌词" onClick={() => show(0)}><X size={17} /></Tool></div>}
   </div>;
 }

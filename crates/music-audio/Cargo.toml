@@ -10,6 +10,7 @@ serde = { version = "1", features = ["derive"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
 karbon-audio.workspace = true
 lofty = "0.22"
+symphonia-core = "0.5.5"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "gzip"] }
 futures-util = "0.3"
 aes = "0.8"

@@ -102,7 +102,7 @@ pub(super) fn source_name(source: &str) -> &str {
     }
 }
 
-fn known_sources<'a>(
+pub(super) fn known_sources<'a>(
     track: &'a Track,
     preferred: Option<&'a Track>,
     bound: Option<&'a Track>,
@@ -153,6 +153,7 @@ impl Aggregator {
         }) = self.storage.setting("session")?
         {
             if remember {
+                self.storage.apply_artwork(&mut status.queue)?;
                 *self.queue_sources.lock().unwrap() = alternatives;
             } else {
                 status = PlayerStatus {
@@ -188,10 +189,21 @@ impl Aggregator {
     }
 
     pub async fn play_track(&self, track: &Track, mut options: PlayOptions) -> Result<Option<String>> {
+        let key = track.key();
+        let art = self.storage.artwork(&key)?;
+        let resolved;
+        let track = if art.manual.is_some() || art.automatic.is_some()
+            || track.cover_url.as_deref().is_some_and(|url| url.starts_with(music_storage::ARTWORK_PREFIX)) {
+            let cover_url = art.manual.or(art.automatic).or(art.original);
+            if track.cover_url != cover_url {
+                resolved = Track { cover_url, ..track.clone() };
+                &resolved
+            } else { track }
+        } else { track };
+        if let Some(queue) = options.queue.as_mut() { self.storage.apply_artwork(queue)?; }
         let id = self
             .audio
             .begin_play(track, options.refresh || options.preferred.is_some());
-        let key = track.key();
         let existing;
         let alternatives = if options.queue.is_some() || options.alternatives.contains_key(&key) {
             options
@@ -244,12 +256,14 @@ impl Aggregator {
                 sources.insert(key.clone(), items);
             }
         }
+        drop(sources);
         if let Some(selected) = provider.filter(|_| options.preferred.is_none() || notice.is_none()) {
             // Never remember a source until the decoder actually accepts its audio.
             if selected.key() != key || self.storage.get_binding(&key).ok().flatten().is_some() {
                 let _ = self.storage.save_binding(&key, &selected);
             }
         }
+        self.schedule_cover(id, track);
         Ok(notice)
     }
 
@@ -284,7 +298,8 @@ impl Aggregator {
         .await.map(|_| ())
     }
 
-    pub fn queue_next(&self, track: Track, alternatives: Vec<Track>) -> Result<()> {
+    pub fn queue_next(&self, mut track: Track, alternatives: Vec<Track>) -> Result<()> {
+        self.storage.apply_artwork(std::slice::from_mut(&mut track))?;
         let mut sources = self.queue_sources.lock().unwrap();
         let mut status = self.audio.status();
         if status.loading || status.queue.is_empty() {

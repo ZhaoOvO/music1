@@ -51,23 +51,27 @@ impl Controls {
         self.fade.store(enabled, Relaxed);
     }
 
+    pub(super) fn fading(&self) -> bool { self.fade.load(Relaxed) }
+
     pub(super) fn player(
         self: Arc<Self>,
         mixer: &Mixer,
-        input: impl Source + Send + 'static,
+        input: rodio::source::Amplify<super::progressive::Pcm>,
         duration_sec: f64,
-        clock: Option<Arc<Clock>>,
+        clock: Arc<Clock>,
     ) -> Player {
         let player = Player::connect_new(mixer);
         player.pause();
-        player.append(Equalizer::new(input, self, duration_sec, clock));
+        let source = Equalizer::new(input, self, duration_sec, clock.clone());
+        player.append(super::gapless::chain(source, clock));
         player
     }
 }
 
 pub(super) struct Equalizer<S> {
     input: S,
-    clock: Option<Arc<Clock>>,
+    pub(super) clock: Arc<Clock>,
+    tap: super::visualizer::Writer,
     controls: Arc<Controls>,
     preset: u8,
     channel: usize,
@@ -87,7 +91,7 @@ impl<S: Source> Equalizer<S> {
         input: S,
         controls: Arc<Controls>,
         duration_sec: f64,
-        clock: Option<Arc<Clock>>,
+        clock: Arc<Clock>,
     ) -> Self {
         let channels = input.channels().get() as usize;
         let rate = input.sample_rate().get();
@@ -109,9 +113,8 @@ impl<S: Source> Equalizer<S> {
             controls,
             preset,
             channel: 0,
-            frame: clock.as_ref().map_or(0, |c| {
-                (c.position().as_secs_f64() * f64::from(rate)).round() as u64
-            }),
+            frame: (clock.position().as_secs_f64() * f64::from(rate)).round() as u64,
+            tap: super::visualizer::Writer::new(rate, channels),
             clock,
             last_frame,
             fade_frames: u64::from(rate).min(last_frame / 2),
@@ -191,13 +194,26 @@ impl<S: Source> Iterator for Equalizer<S> {
 
     fn next(&mut self) -> Option<f32> {
         if self.channel == 0 {
-            if let Some(time) = self.clock.as_ref().and_then(|clock| clock.pending_seek()) {
+            let target = self.clock.pending_seek().or_else(|| self.clock.repeat.frames(self.sample_rate().get())
+                .filter(|&(_, end)| self.frame >= end).map(|(start, _)| start));
+            if let Some(time) = target {
                 let result = self.try_seek(time);
-                self.clock.as_ref().unwrap().finish_seek(time, result);
+                self.clock.finish_seek(time, result);
             }
         }
-        let sample = self.input.next()?;
-        if self.clock.as_ref().is_some_and(|clock| clock.buffering.load(Relaxed)) {
+        let sample = match self.input.next() {
+            Some(sample) => sample,
+            None => {
+                // A tagged duration may be slightly longer than the last decoded frame.
+                let (start, _) = self.clock.repeat.frames(self.sample_rate().get())?;
+                if self.clock.failure.get().is_some() || self.frame <= (start.as_secs_f64() * f64::from(self.sample_rate().get())).round() as u64 { return None; }
+                let result = self.try_seek(start);
+                self.clock.finish_seek(start, result);
+                self.input.next()?
+            }
+        };
+        if self.clock.buffering.load(Relaxed) {
+            self.tap.reset();
             return Some(0.0);
         }
         if self.channel == 0 {
@@ -222,12 +238,14 @@ impl<S: Source> Iterator for Equalizer<S> {
             let old = self.previous.process(self.channel, sample);
             output += (old - output) * (self.transition as f32 / self.transition_frames as f32);
         }
+        output *= self.fade_gain;
+        self.tap.push(&self.clock.visualizer, self.channel, output);
         self.channel += 1;
         if self.channel == self.current.states.len() {
             self.channel = 0;
             self.transition = self.transition.saturating_sub(1);
         }
-        Some(output * self.fade_gain)
+        Some(output)
     }
 }
 
@@ -254,6 +272,7 @@ impl<S: Source> Source for Equalizer<S> {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.input.try_seek(pos)?;
+        self.tap.reset();
         self.frame = (pos.as_secs_f64() * f64::from(self.sample_rate().get())).round() as u64;
         self.current.states.fill(Default::default());
         self.transition = 0;

@@ -199,33 +199,30 @@ fn write_tags(file: &mut File, options: &DownloadSettings, track: &Track) -> lof
     }
 }
 
-async fn cover(url: Option<&str>) -> Option<(&'static str, Vec<u8>)> {
-    const LIMIT: usize = 10 * 1024 * 1024;
-    let url = reqwest::Url::parse(url?).ok()?;
-    if !matches!(url.scheme(), "https" | "http") || !url.username().is_empty() || url.password().is_some() {
-        return None;
+async fn cover(agg: &Aggregator, track: &Track) -> Option<(&'static str, Vec<u8>)> {
+    let bytes = agg.cover_bytes(track).await?;
+    Some((music_aggregator::image_extension(&bytes)?, bytes))
+}
+
+pub(super) fn save_artwork(agg: &Aggregator, default: PathBuf, track: &Track, data: &[u8]) -> CmdResult<String> {
+    let mut options = settings(agg)?;
+    if options.dir.is_empty() {
+        options.dir = default.to_string_lossy().into_owned();
     }
-    let mut response = music_storage::network::client().timeout(Duration::from_secs(10)).build().ok()?
-        .get(url).send().await.ok()?.error_for_status().ok()?;
-    if response.content_length().is_some_and(|n| n > LIMIT as u64) { return None; }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > LIMIT { return None; }
-        bytes.extend_from_slice(&chunk);
+    let ext = music_aggregator::image_extension(data).ok_or("图片格式不受支持")?;
+    let (dir, stem) = destination(&options, track).map_err(|e| format!("下载目录不可用：{e}"))?;
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut suffix = 2;
+    while path.try_exists().map_err(|e| e.to_string())? {
+        path = dir.join(format!("{stem} ({suffix}).{ext}"));
+        suffix += 1;
     }
-    let ext = match bytes.as_slice() {
-        [0xff, 0xd8, 0xff, ..] => "jpg",
-        b if b.starts_with(b"\x89PNG\r\n\x1a\n") => "png",
-        b if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") => "webp",
-        b if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") => "gif",
-        _ => return None,
-    };
-    Some((ext, bytes))
+    sidecar(&path, ext, data).map_err(|e| format!("保存封面失败：{e}"))?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 async fn lyrics(agg: &Aggregator, track: &Track) -> Option<String> {
-    let bound = agg.storage.setting::<String>(&format!("lrc:{}", track.key())).ok().flatten();
-    if let Some(text) = bound.filter(|s| !s.trim().is_empty()) { return Some(text); }
+    if let Some(saved) = super::saved_lyrics(agg, track).ok()? { return Some(saved.lrc); }
     let bundle = tokio::time::timeout(Duration::from_secs(5), agg.get_lyrics(track)).await.ok()?;
     (!bundle.lrc.trim().is_empty()).then_some(bundle.lrc)
 }
@@ -291,7 +288,7 @@ async fn export_copy(agg: &Aggregator, track: &Track) -> CmdResult<Vec<&'static 
         .filter(|entry| entry.downloaded).ok_or("找不到离线文件")?;
     let (lrc, image) = tokio::join!(
         async { if options.lyrics { lyrics(agg, track).await } else { None } },
-        async { if options.cover { cover(track.cover_url.as_deref()).await } else { None } }
+        async { if options.cover { cover(agg, track).await } else { None } }
     );
     tauri::async_runtime::spawn_blocking(move || save_copy(options, entry, lrc, image))
         .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())

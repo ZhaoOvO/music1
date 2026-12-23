@@ -106,7 +106,7 @@ export function TrackList({ tracks, alternatives, cache, offline, libraryFilter,
           {selection ? <input type="checkbox" aria-label={`选择 ${t.title}`} checked={selection.has(key)} onChange={toggle} /> :
             <span className="track-index tabular">{waiting === key ? <Loader2 size={16} className="spin" /> : current === key && player.playing ? <Music2 size={16} /> : String(i + 1).padStart(2, "0")}</span>}
           <div className="song-cell-main">
-            <Cover src={t.cover_url} className="row-cover" />
+            <Cover src={current === key ? player.current_track?.cover_url : t.cover_url} className="row-cover" />
             <div className="mini-info">
               <div className="mini-title" title={t.title}>{t.title}</div>
               {t.artist ? <button className="mini-artist" title={`查看歌手：${t.artist}`} onClick={() => browse("artist", t, tracks)}>{t.artist}</button> : <div className="mini-artist">未知歌手</div>}

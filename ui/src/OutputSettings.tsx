@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw } from "lucide-react";
+import { usePreference } from "./preferences";
 import type { OutputFormat as Format, OutputStatus, PlayerStatus } from "./types";
 
 interface Choice {
@@ -47,13 +48,63 @@ export function outputLabel(route: OutputStatus, source: string | null, device?:
   return `${converted}${mode} · ${device ? `${device} · ` : ""}${formatLabel(format)}`;
 }
 
+function DeviceDelay({ endpoint, name, disabled }: { endpoint: string; name: string; disabled: boolean }) {
+  const [saved, save] = usePreference(`outputDelay.${endpoint}`, 0, -2000, 2000);
+  const [draft, setDraft] = useState<string>();
+  return <form className="form-row" style={{ marginTop: 14 }} onSubmit={e => {
+    e.preventDefault();
+    if (draft !== undefined && !disabled) save(Number(draft));
+    setDraft(undefined);
+  }}>
+    <label htmlFor="device-delay" style={{ overflowWrap: "anywhere" }}>歌词延迟（毫秒） · {name}</label>
+    <div className="button-row">
+      <input id="device-delay" type="number" className="tabular" required min={-2000} max={2000} step={1}
+        style={{ minWidth: 0, maxWidth: 120 }} aria-describedby="delay-help" disabled={disabled}
+        value={draft ?? saved} onChange={e => setDraft(e.target.value)}
+        onKeyDown={e => { if (e.key === "Escape") setDraft(undefined); }} />
+      <button className="qq-btn" disabled={disabled || draft === undefined || Number(draft) === saved}>应用</button>
+      <button type="button" className="link-btn" disabled={disabled || (!saved && draft === undefined)}
+        onClick={() => { setDraft(undefined); if (saved) save(0); }}>归零</button>
+    </div>
+    <span id="delay-help" className="view-sub">歌词太快填正数，太慢填负数。每台设备单独记忆，范围 ±2000 毫秒，所有窗口同步生效。</span>
+  </form>;
+}
+
+function gainLabel(gain: PlayerStatus["gain"]) {
+  if (!gain || gain.mode === "off") return "原始响度";
+  const mode = gain.mode === "estimate" ? "开头估算" : gain.mode === "track" ? "ReplayGain 单曲" : "ReplayGain 专辑";
+  if (gain.missing) return `${mode} · 未读到有效标签，保留原始响度`;
+  return `${mode} ${gain.db > 0 ? "+" : ""}${gain.db.toFixed(2)} dB${gain.limited ? "（已限制增益，防止削波）" : ""}`;
+}
+
+function SignalChain({ player, preset, route }: { player: PlayerStatus; preset: string; route: OutputStatus }) {
+  const [fade] = usePreference("fade", 0);
+  const { decoded_rate_hz: rate, channels, sample_rate_hz: sourceRate, bit_depth: depth, direct } = player;
+  const out = route.format;
+  if (!out || !rate || !channels) return null;
+  const input = [player.format, depth && `${depth} 位`, sourceRate && `${sourceRate} Hz`, `${channels} 声道`].filter(Boolean).join(" · ");
+  const conversion = [rate !== out.rate && `重采样至 ${out.rate} Hz`, channels !== out.channels && `转换为 ${out.channels} 声道`].filter(Boolean);
+  return <>
+    <h2>音频信号链</h2>
+    <dl className="glass-desc tabular" style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "7px 20px", margin: "10px 0 0", overflowWrap: "anywhere" }}>
+      <dt>音源</dt><dd>{input}</dd>
+      <dt>解码</dt><dd>{direct ? depth === 1 ? "原生 DSD" : "整数 PCM" : `${depth === 1 ? "DSD 转 " : ""}32 位浮点 PCM · ${rate} Hz`}</dd>
+      <dt>处理</dt><dd>{direct ? "直通，跳过音量平衡、音效和渐入渐出" :
+        [gainLabel(player.gain), preset, fade && "渐入渐出", `音量 ${Math.round(player.volume * 100)}%`].filter(Boolean).join(" · ")}</dd>
+      <dt>转换</dt><dd>{conversion.join(" · ") || "原采样率、原声道"}</dd>
+    </dl>
+  </>;
+}
+
 const defaultOutput: Preference = { id: "", mode: "auto" };
 
-export function OutputSettings({ flash, player, pending }: {
+export function OutputSettings({ flash, player, pending, preset }: {
   flash: (text: string, error?: boolean) => void;
   player: PlayerStatus;
   pending: boolean;
+  preset: string;
 }) {
+  const [normalize, setNormalize] = usePreference("normalize", 0, 0, 3);
   const [outputs, setOutputs] = useState<Outputs>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -122,6 +173,9 @@ export function OutputSettings({ flash, player, pending }: {
   const exclusive = pref.mode === "exclusive";
   const rawPcm = exclusive && !!pref.bitPerfect;
   const driver = exclusive ? pref.dsdDriver : null;
+  const asio = route?.dsdDriver || (player.direct && player.bit_depth === 1 ? driver : null);
+  const endpoint = asio ? `asio.${asio}` : route?.active || device?.id;
+  const endpointName = asio ? `ASIO · ${asio}` : route?.active ? active?.name ?? "当前输出设备" : device?.name;
   const drivers = outputs?.asioDrivers ?? [];
   const playing = player.playing || player.loading || pending;
   const disabled = busy || compatible;
@@ -142,6 +196,21 @@ export function OutputSettings({ flash, player, pending }: {
     void select({ id: pref.id, mode: "custom", format: target.format, bufferMs });
   }
   return <>
+    <div className="setting-line" style={{ flexWrap: "wrap" }}>
+      <label htmlFor="normalization" style={{ flex: "1 1 240px" }}>音量平衡
+        <span className="view-sub" id="normalization-help">{player.direct ? "直通时不调整音量。" : "从下一首开始生效。"}
+          {normalize === 1 ? "用歌曲开头的响度估算音量。" : normalize >= 2
+            ? `${normalize === 3 ? "保留专辑内的音量差异。" : "按每首歌的响度调整。"}无对应标签时保留原始响度；无峰值标签时不放大。`
+            : "保留歌曲的原始响度。"}</span>
+      </label>
+      <select id="normalization" value={normalize} aria-describedby="normalization-help"
+        onChange={e => setNormalize(Number(e.target.value))}>
+        <option value={0}>关闭</option>
+        <option value={2}>ReplayGain 单曲</option>
+        <option value={3}>ReplayGain 专辑</option>
+        <option value={1}>估算响度</option>
+      </select>
+    </div>
     <h2>音频设备</h2>
     <div className="form-row" aria-busy={busy}>
       <label htmlFor="audio-output">输出设备</label>
@@ -215,8 +284,10 @@ export function OutputSettings({ flash, player, pending }: {
         </select>
       </div>
     </div>}
+    {endpoint && endpointName && <DeviceDelay key={endpoint} endpoint={endpoint} name={endpointName} disabled={busy} />}
+    {route && <SignalChain player={player} preset={preset} route={route} />}
     <div className="setting-line" role="status">
-      <span style={{ overflowWrap: "anywhere" }}>{route?.format ? outputLabel(route, player.format, active?.name)
+      <span style={{ overflowWrap: "anywhere" }}>{route?.format ? `输出：${outputLabel(route, player.format, active?.name)}`
         : pref.id && !device ? "所选设备未连接。"
         : exclusive && device ? "设备未占用，播放时自动选择输出格式。"
         : choice ? `播放格式：${formatLabel(choice.format)}`
