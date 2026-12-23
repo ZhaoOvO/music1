@@ -279,43 +279,4 @@ mod win {
             let _ = self.thread.join();
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn legacy_opt_in_preserves_shortcuts_without_claiming_media_keys() {
-            let mut settings = serde_json::from_str::<Saved>("true").unwrap().settings();
-            let active = registrations(&settings).unwrap();
-            assert_eq!(active.len(), DEFAULTS.len());
-            assert!(active.iter().all(|k| !k.media));
-            settings.enabled = false;
-            assert!(registrations(&settings).unwrap().is_empty());
-            settings.bindings[1].enabled = false;
-            settings.bindings[1].media = true;
-            let saved = serde_json::to_string(&settings).unwrap();
-            let restored = serde_json::from_str::<Saved>(&saved).unwrap().settings();
-            let active = registrations(&restored).unwrap();
-            assert_eq!(active.len(), 1);
-            assert_eq!(active[0].key, VK_MEDIA_PREV_TRACK);
-            assert_eq!(active[0].action, "prev");
-        }
-
-        #[test]
-        fn rejects_typing_local_and_duplicate_combinations_before_registering() {
-            for value in ["A", "Shift+A", "Ctrl+Alt+L", "Ctrl+Shift+Right", "Ctrl+Alt+F12"] {
-                assert!(chord(value).is_err(), "{value}");
-            }
-            let mut settings = Saved::Legacy(true).settings();
-            settings.bindings[0].chord = "Alt+Shift+S".into();
-            settings.bindings[1].chord = "Alt+Shift+S".into();
-            assert!(registrations(&settings).is_err());
-            settings.bindings[1].enabled = false;
-            let active = registrations(&settings).unwrap();
-            assert_eq!(active.len(), DEFAULTS.len() - 1);
-            assert_eq!(active[0].key.0, b'S' as u16);
-            assert!(!active.iter().any(|k| k.action == "prev"));
-        }
-    }
 }

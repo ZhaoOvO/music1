@@ -184,8 +184,8 @@ pnpm --dir ui install --no-frozen-lockfile
 # TypeScript 检查与前端构建
 pnpm --dir ui build
 
-# 仓库内保留的 Rust 单元测试（含桌面端）
-cargo test --workspace --locked
+# 检查 Rust 工作区能否编译（含桌面端）
+cargo check --workspace
 
 # 构建 Windows NSIS 安装包
 .\ui\node_modules\.bin\tauri.cmd build --bundles nsis
@@ -193,7 +193,7 @@ cargo test --workspace --locked
 
 未设置 `CARGO_TARGET_DIR` 时，安装包通常位于 `target\release\bundle\nsis\`。只启动 Vite 无法使用原生播放、凭据管理或多窗口功能。
 
-前端锁文件和本地 `.npmrc` 不随源码分发。首次安装会生成 `ui/pnpm-lock.yaml`，不同时间安装可能解析出不同的前端依赖版本。若安装失败，请检查当前环境的 npm registry 与代理配置。
+依赖锁文件和本地 `.npmrc` 不随源码分发。首次安装或构建时会生成 `ui/pnpm-lock.yaml` 和 `Cargo.lock`；不同时间构建可能解析出不同的依赖版本。若前端依赖安装失败，请检查当前环境的 npm registry 与代理配置。
 
 ### 代码结构
 

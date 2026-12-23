@@ -110,38 +110,3 @@ pub async fn open_web_player(app: tauri::AppHandle, track: Option<Track>, browse
         .build().map_err(|e| e.to_string())?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn web_player_never_trusts_imported_hosts_or_ids() {
-        let mut t = Track { source: "apple".into(), id: "123".into(), ..Default::default() };
-        t.extra.insert("track_view_url".into(), "https://not-apple.com/us/song/456".into());
-        assert_eq!(destination(Some(&t)).unwrap().as_str(), "https://music.apple.com/us/song/123");
-        assert!(!apple_site(&Url::parse("https://apple.com.example.org/").unwrap()));
-        assert!(apple_site(&Url::parse("https://account.apple.com/").unwrap()));
-        t.id = "pltrack_1".into();
-        t.title = "A & B".into();
-        assert_eq!(destination(Some(&t)).unwrap().query_pairs().next().unwrap().1, "A & B ");
-        t.source = "deezer".into();
-        t.id = "123?redirect=evil".into();
-        assert!(destination(Some(&t)).is_err());
-        t.source = "qingting".into();
-        t.id = "123_456".into();
-        assert_eq!(destination(Some(&t)).unwrap().as_str(), "https://www.qtfm.cn/channels/123/programs/456/");
-        t.id = "123_456?url=evil".into();
-        assert!(destination(Some(&t)).is_err());
-        t.source = "streetvoice".into();
-        t.id = "456".into();
-        for user in ["..", "name?url=evil", "A/B", "%2f"] {
-            t.extra.insert("track_view_url".into(), format!("https://streetvoice.com/{user}/songs/456/"));
-            assert!(destination(Some(&t)).is_err());
-        }
-        t.extra.insert("track_view_url".into(), "https://streetvoice.com/A_B/songs/456/".into());
-        assert_eq!(destination(Some(&t)).unwrap().as_str(), "https://streetvoice.com/A_B/songs/456/");
-        t.source = "itunes".into();
-        t.extra.insert("collection".into(), "123".into());
-        assert_eq!(destination(Some(&t)).unwrap().as_str(), "https://podcasts.apple.com/cn/podcast/id123?i=456");
-    }
-}

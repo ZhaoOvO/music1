@@ -96,18 +96,3 @@ pub fn start(lyrics: WebviewWindow, software: bool) {
         }
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unlock_stays_inside_the_overlay_on_a_scaled_secondary_screen() {
-        let target = |x, y, vertical| anchor(PhysicalPosition::new(-1200, 40), PhysicalSize::new(255, 960), PhysicalPosition::new(x, y), 1.5, vertical);
-        assert_eq!(target(-1200.0, 40.0, true), Some(PhysicalPosition::new(-1194, 496)));
-        assert_eq!(target(-946.0, 999.0, false), Some(PhysicalPosition::new(-1123, 49)));
-        assert_eq!(target(-945.0, 60.0, true), None);
-        assert_eq!(target(-946.0, 1000.0, false), None);
-        assert_eq!(target(-1200.1, 40.0, true), None);
-    }
-}

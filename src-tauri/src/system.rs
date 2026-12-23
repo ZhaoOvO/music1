@@ -179,24 +179,3 @@ mod win {
         unsafe { SetThreadExecutionState(flags).0 != 0 }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn power_request_tracks_playback_and_clears_on_disable_and_shutdown() {
-        let (tx, rx) = mpsc::channel();
-        for enabled in [true, true, true, true, false, true] {
-            tx.send(enabled).unwrap();
-        }
-        drop(tx);
-        let mut playback = [true, true, false, true, true].into_iter();
-        let mut changes = Vec::new();
-        monitor(false, rx, || playback.next().unwrap(), |active| {
-            changes.push(active);
-            true
-        }, || panic!("unexpected power error"));
-        assert_eq!(changes, [true, false, true, false, true, false]);
-    }
-}

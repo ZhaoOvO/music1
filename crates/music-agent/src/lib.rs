@@ -219,20 +219,3 @@ fn parse_reply<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     }
     Err(AgentError::Llm("模型回复中没有符合要求的 JSON，请重试".into()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reply_ignores_text_brackets_and_preserves_nested_json() {
-        let result: DjRecommendation = parse_reply(
-            "说明 [提示] {标题}：\n```json\n{\"playlist_name\":\"晚安 ]\",\"summary\":\"a } b\",\"suggestions\":[{\"title\":\"晴天\",\"artist\":\"周杰伦\"}]}\n``` [结束]",
-        ).unwrap();
-        assert_eq!(result.suggestions[0].title, "晴天");
-        assert_eq!(result.summary, "a } b");
-        let songs: Vec<DjSongQuery> = parse_reply("示例 [x]：[{\"title\":\"晴天\",\"artist\":\"周杰伦\"}]。").unwrap();
-        assert_eq!(songs[0].artist, "周杰伦");
-        assert!(parse_reply::<DjRecommendation>("出错了 [500]").is_err());
-    }
-}

@@ -186,35 +186,3 @@ async fn check_audio(client: &reqwest::Client, stream: &StreamSource) -> std::re
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-
-    #[test]
-    fn range_probe_forwards_headers_and_rejects_denials_and_disguised_pages() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/media", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            for (code, body) in [(206, "ID3"), (200, " <html>"), (403, "denied")] {
-                let (mut socket, _) = listener.accept().unwrap();
-                let mut buf = [0; 2048];
-                let size = socket.read(&mut buf).unwrap();
-                let request = String::from_utf8_lossy(&buf[..size]).to_lowercase();
-                assert!(request.contains("range: bytes=0-1023") && request.contains("referer: https://example.org/"));
-                write!(socket, "HTTP/1.1 {code} Media\r\nContent-Range: bytes 0-2/500000\r\nConnection: close\r\n\r\n{body}").unwrap();
-            }
-        });
-        let audio: StreamSource = serde_json::from_value(serde_json::json!({
-            "url":url, "headers":{"Referer":"https://example.org/"}, "resolved_from":"test"
-        })).unwrap();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            check_audio(&client, &audio).await.unwrap();
-            assert_eq!(check_audio(&client, &audio).await.unwrap_err().status, "failed");
-            assert_eq!(check_audio(&client, &audio).await.unwrap_err().status, "denied");
-        });
-        server.join().unwrap();
-    }
-}

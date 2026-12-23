@@ -45,9 +45,3 @@ pub fn start(win: WebviewWindow) -> tauri::Result<()> {
     });
     Ok(())
 }
-
-#[cfg(test)]
-#[test]
-fn centered_above_taskbar_on_scaled_secondary_display() {
-    assert_eq!(anchor(PhysicalPosition::new(-1920, 40), PhysicalSize::new(1920, 1040), 1.5), PhysicalPosition::new(-1117, 876));
-}

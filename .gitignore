@@ -1,4 +1,5 @@
-# Rust, Tauri and frontend builds. Keep Cargo.lock.
+# Rust, Tauri and frontend builds
+/Cargo.lock
 /target/
 /src-tauri/target/
 /src-tauri/gen/
