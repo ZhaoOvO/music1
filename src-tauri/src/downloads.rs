@@ -141,8 +141,11 @@ fn destination(options: &DownloadSettings, track: &Track) -> io::Result<(PathBuf
 fn audio_ext(file: &mut File, hint: &str) -> io::Result<&'static str> {
     let kind = Probe::new(BufReader::new(&mut *file)).guess_file_type()?.file_type();
     file.rewind()?;
+    let known = music_alist::AUDIO_EXTS.iter().copied().find(|ext| ext.eq_ignore_ascii_case(hint));
     Ok(match kind.or_else(|| FileType::from_ext(hint)) {
+        Some(FileType::Mpeg) if matches!(known, Some("mp1" | "mp2" | "mpa")) => known.unwrap(),
         Some(FileType::Mpeg) => "mp3",
+        Some(FileType::Mp4) if known == Some("m4b") => "m4b",
         Some(FileType::Mp4) => "m4a",
         Some(FileType::Aac) => "aac",
         Some(FileType::Flac) => "flac",
@@ -154,8 +157,7 @@ fn audio_ext(file: &mut File, hint: &str) -> io::Result<&'static str> {
         Some(FileType::WavPack) => "wv",
         Some(FileType::Mpc) => "mpc",
         Some(FileType::Speex) => "spx",
-        _ if hint == "webm" => "webm",
-        _ => return Err(io::Error::other("无法识别音频格式")),
+        _ => known.ok_or_else(|| io::Error::other("无法识别音频格式"))?,
     })
 }
 

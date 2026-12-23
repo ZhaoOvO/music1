@@ -190,7 +190,7 @@ impl Aggregator {
     pub async fn play_track(&self, track: &Track, mut options: PlayOptions) -> Result<Option<String>> {
         let id = self
             .audio
-            .begin_play(options.refresh || options.preferred.is_some());
+            .begin_play(track, options.refresh || options.preferred.is_some());
         let key = track.key();
         let existing;
         let alternatives = if options.queue.is_some() || options.alternatives.contains_key(&key) {

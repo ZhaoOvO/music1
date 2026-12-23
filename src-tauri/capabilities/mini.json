@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "mini",
-  "description": "Move and fold the mini player, and toggle desktop lyrics",
+  "description": "Move and fold the mini player and manage its playback queue",
   "windows": ["mini"],
   "permissions": [
     "core:event:allow-listen",

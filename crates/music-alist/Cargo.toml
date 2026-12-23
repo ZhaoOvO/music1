@@ -8,6 +8,7 @@ music-model = { path = "../music-model" }
 music-storage = { path = "../music-storage" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 lofty = "0.22"
+karbon-audio.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

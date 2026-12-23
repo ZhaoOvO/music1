@@ -90,11 +90,41 @@ function mapSong(s) {
   };
 }
 
+// YRC uses absolute milliseconds. Preserve both rests and word lengths in inline LRC.
+function wordLrc(yrc) {
+  const lines = [];
+  let synced = false;
+  for (const row of yrc.split(/\r?\n/)) {
+    const line = /^\[(\d+),(\d+)\](.*)$/.exec(row);
+    if (!line) continue;
+    const start = Number(line[1]), end = start + Number(line[2]);
+    if (!Number.isSafeInteger(end) || start >= 60000000) continue;
+    const parts = line[3].split(/\((\d+),(\d+),\d+\)/);
+    let previous = start, timed = false, valid = !parts[0];
+    let plain = parts[0], text = "";
+    for (let i = 1; i < parts.length; i += 3) {
+      const ms = Number(parts[i]), duration = Number(parts[i + 1]), word = parts[i + 2];
+      if (ms < previous || ms + duration > end) valid = false;
+      previous = ms;
+      if (duration > 0 && word.trim()) timed = true;
+      plain += word;
+      text += `<${ms - start},${duration},0>${word}`;
+    }
+    if (!plain.trim()) continue;
+    // A bad row must not discard the timings of the rest of the song.
+    if (valid && timed) synced = true;
+    const minutes = String(Math.floor(start / 60000)).padStart(2, "0");
+    const seconds = (start % 60000 / 1000).toFixed(3).padStart(6, "0");
+    lines.push(`[${minutes}:${seconds}]${valid && timed ? text : plain}`);
+  }
+  return synced ? lines.join("\n") : "";
+}
+
 globalThis.plugin = {
   meta: {
     id: "netease",
     name: "网易云音乐",
-    version: "1.3.0",
+    version: "1.4.0",
     supports_qr_login: true,
     supports_toplists: true,
   },
@@ -179,25 +209,33 @@ globalThis.plugin = {
   },
 
   getLyric(track) {
-    const resp = host.http({
-      url:
-        "https://music.163.com/api/song/lyric?id=" +
-        encodeURIComponent(track.id) +
-        "&lv=-1&kv=-1&tv=-1&rv=-1",
-      headers: {
-        Referer: "https://music.163.com/",
-      },
-    });
-    try {
-      const data = JSON.parse(resp.body || "{}");
-      return {
-        lrc: ((data.lrc || {}).lyric || "").trim(),
-        trans_lrc: ((data.tlyric || {}).lyric || "").trim() || null,
-        roma_lrc: ((data.romalrc || {}).lyric || "").trim() || null,
+    const query = "?id=" + encodeURIComponent(track.id) + "&lv=-1&kv=-1&tv=-1&rv=-1";
+    for (const path of ["/v1" + query + "&yv=-1&ytv=-1&yrv=-1", query]) {
+      const resp = host.http({
+        url: "https://music.163.com/api/song/lyric" + path,
+        headers: { Referer: "https://music.163.com/" },
+        anonymous: true, timeout_ms: 2200,
+      });
+      if (resp.status === 401 || resp.status === 403 || resp.status === 429) break;
+      if (resp.status !== 200) continue;
+      let data;
+      try { data = JSON.parse(resp.body); } catch (_) { continue; }
+      if (data?.code != null && Number(data.code) !== 200) {
+        if ([401, 403, 429].includes(Number(data.code))) break;
+        continue;
+      }
+      const lyric = field => typeof field?.lyric === "string" ? field.lyric.trim() : "";
+      const timed = wordLrc(lyric(data?.yrc));
+      const lrc = timed || lyric(data?.lrc);
+      const aligned = (words, lines) => (timed ? lyric(words) || lyric(lines) : lyric(lines) || lyric(words)) || null;
+      if (lrc) return {
+        lrc,
+        trans_lrc: aligned(data.ytlrc, data.tlyric),
+        roma_lrc: aligned(data.yromalrc, data.romalrc),
       };
-    } catch (_) {
-      return { lrc: "", trans_lrc: null, roma_lrc: null };
+      if (data?.nolyric || data?.uncollected) break;
     }
+    return { lrc: "", trans_lrc: null, roma_lrc: null };
   },
 
   getTopLists() {

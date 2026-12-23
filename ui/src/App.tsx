@@ -95,7 +95,11 @@ export function App() {
   const [loginStatus, setLoginStatus] = useState<Record<string, string>>({});
   const [recent, setRecent] = useState(profile.history.recent);
   const [player, setPlayer] = useState(emptyPlayer);
-  const [pending, setPending] = useState<Track | null>(null);
+  const lastVolume = useRef(0.85);
+  const [requested, setPending] = useState<Track | null>(null);
+  const pending = requested ?? player.pending_track ?? null;
+  const seekSequence = useRef(0);
+  const [seeking, setSeeking] = useState<number | null>(null);
   const [failure, setFailure] = useState<{ message: string; retry?: () => void } | null>(null);
   const request = useRef(0);
   const lyrics = useLyrics(player);
@@ -234,6 +238,12 @@ export function App() {
 
   const current = player.current_track;
   const currentKey = current ? keyOf(current) : "";
+  const switching = pending && keyOf(pending) !== currentKey;
+  const playhead = pending || seeking !== null ? {
+    ...player,
+    duration_sec: switching ? pending.duration_sec : player.duration_sec,
+    position_sec: seeking ?? player.pending_seek_sec ?? (switching ? 0 : player.position_sec),
+  } : player;
   useEffect(() => {
     if (!current || !player.active_source) return;
     setFailure(null);
@@ -416,6 +426,15 @@ export function App() {
     return play(track, { queue, queueIndex, preferred, alternatives });
   };
   const control = async (action: string, value?: number) => {
+    if (action === "volume" && (player.direct || (!player.volume && (pending || player.loading)))) {
+      flash(player.direct ? "直通时只能静音，请用硬件调节音量。" : "正在加载，请稍后再取消静音。");
+      return;
+    }
+    if (action === "mute") {
+      if (player.volume) lastVolume.current = player.volume;
+      value = player.volume ? 0 : lastVolume.current;
+      action = "volume";
+    }
     if (action === "toggle" && !current) {
       const list = tab === "search" ? results : tab === "cloud" ? cloudTracks.current : tab === "home" ? daily : library;
       if (!list.length) { searchInput.current?.focus(); flash("请先选择一首歌曲"); return; }
@@ -424,11 +443,16 @@ export function App() {
     const changing = ["next", "prev", "stop"].includes(action);
     if (changing) { request.current++; setPending(null); setFailure(null); }
     const id = request.current;
+    const seek = action === "seek" ? ++seekSequence.current : null;
+    if (seek !== null) setSeeking(value ?? null);
+    const latest = () => id === request.current && (seek === null || seek === seekSequence.current);
     try {
       const status = await api.playerControl(action, value);
-      if (id === request.current) setPlayer(status);
+      if (latest()) setPlayer(status);
     } catch (err) {
-      if (id === request.current) setFailure({ message: String(err), retry: () => control(action, value) });
+      if (latest()) setFailure({ message: String(err), retry: () => control(action, value) });
+    } finally {
+      if (seek === seekSequence.current) setSeeking(null);
     }
   };
   const changeQuality = async (quality: Quality) => {
@@ -442,7 +466,7 @@ export function App() {
     } catch (err) { flash(String(err), true); }
   };
 
-  const changeVolume = (up: boolean) => control("volume", Math.max(0, Math.min(1.2, player.volume + (up ? 0.05 : -0.05))));
+  const changeVolume = (up: boolean) => control("volume", Math.max(0, Math.min(1, player.volume + (up ? 0.05 : -0.05))));
   useGlobalShortcuts(flash, async action => {
     if (action === "main") {
       const win = getCurrentWindow();
@@ -478,7 +502,7 @@ export function App() {
       else if (e.ctrlKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         const forward = e.key === "ArrowRight";
         if (!e.shiftKey) control(forward ? "next" : "prev");
-        else if (current) control("seek", player.position_sec + (forward ? 5 : -5));
+        else if (pending || current) control("seek", playhead.position_sec + (forward ? 5 : -5));
       }
       else if (e.ctrlKey && e.key.toLowerCase() === "l") setShowLyrics(v => !v);
       else if (e.ctrlKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) changeVolume(e.key === "ArrowUp");
@@ -499,8 +523,8 @@ export function App() {
     } catch (err) { flash(String(err), true); }
   };
   const toggleFav = (t: Track) => changePlaylist("favorites", [t], favKeys.has(keyOf(t)));
-  const { mini, toggle: toggleMini } = useMiniPlayer(player, pending, favKeys.has(currentKey), failure?.message,
-    control, () => current && toggleFav(current), message => flash(message, true));
+  const { mini, toggle: toggleMini } = useMiniPlayer(playhead, pending, lyrics, favKeys, failure?.message,
+    control, toggleFav, (track, queueIndex) => play(track, { queueIndex }), message => flash(message, true));
   const countingDown = !!player.sleep_remaining_sec;
   useEffect(() => {
     if (!isTauri() || (!player.playing && !countingDown)) return;
@@ -511,8 +535,9 @@ export function App() {
       if (reading || (document.hidden && !mini)) return;
       reading = true;
       try {
+        const seek = seekSequence.current;
         const [position_sec, sleep_remaining_sec] = await api.playerProgress();
-        if (!stopped) setPlayer(prev => prev.position_sec === position_sec && prev.sleep_remaining_sec === sleep_remaining_sec
+        if (!stopped && seek === seekSequence.current) setPlayer(prev => prev.position_sec === position_sec && prev.sleep_remaining_sec === sleep_remaining_sec
           ? prev : { ...prev, position_sec, sleep_remaining_sec });
       } catch (err) { if (!stopped) flash(String(err), true); }
       reading = false;
@@ -1005,7 +1030,7 @@ export function App() {
 
                 <div className="glass-card">
                   <h2>本地音乐</h2>
-                  <p className="glass-desc">支持 FLAC、MP3、M4A 等格式，可读取同名 LRC 歌词。</p>
+                  <p className="glass-desc">支持 FLAC、APE、WAV、ALAC、DSD、MP3、Opus、WMA 等格式，可读取同名 LRC 歌词。</p>
                   <div className="form-row">
                     <label htmlFor="local-dirs">本地目录（每行一个路径）</label>
                     <textarea id="local-dirs"
@@ -1062,11 +1087,13 @@ export function App() {
                 {configToggle("online_first", "优先尝试在线音源", "关闭时优先播放已有下载和缓存。开启后先尝试在线版本，不可用时再读取本机文件。")}
                 <h2>播放方式</h2>
                 <Option name="autoNext" label="自动播放下一首" description="关闭后播完当前歌曲就停止，单曲循环也会暂停。" />
-                <Option name="normalize" label="自动平衡音量" description="从下一首开始，减小不同歌曲之间的响度差异。" />
-                 <Option name="fade" label="音乐渐入渐出" initial={0} description="在歌曲开头和结尾各用约 1 秒平滑调整音量。" />
+                {player.direct ? <p className="view-sub">直通时停用音效、自动平衡音量和渐入渐出。</p> : <>
+                  <Option name="normalize" label="自动平衡音量" initial={0} description="默认保留原始响度。开启后从下一首开始减小歌曲间的音量差异。" />
+                  <Option name="fade" label="音乐渐入渐出" initial={0} description="在歌曲开头和结尾各用约 1 秒平滑调整音量。" />
+                </>}
                  <Option name="memoryPlayback" label="本地文件使用内存播放" initial={0} description="从下一首起，将不超过 128 MB 的本地或离线音频载入内存。大文件仍从磁盘读取。" />
                 <Option name="singleInsert" label="点播时只加入这一首" initial={0} description="保留队列，已有歌曲直接跳转。搜索结果、播放全部和批量播放仍替换队列。" />
-                {isTauri() && <OutputSettings flash={flash} />}
+                {isTauri() && <OutputSettings flash={flash} player={player} pending={!!pending} />}
               </div>}
               {settings === "shortcuts" && <ShortcutSettings flash={flash} />}
               {settings === "download" && <div className="local-settings">
@@ -1377,7 +1404,7 @@ export function App() {
         </>}
         {inspection && <SourceInspector tracks={inspection} close={() => setInspection(null)} openWeb={openWeb} />}
       </main>
-      <PlayerBar player={player} pending={pending} quality={config?.preferred_quality} liked={favKeys.has(currentKey)}
+      <PlayerBar player={playhead} pending={pending} quality={config?.preferred_quality} liked={favKeys.has(currentKey)}
          songMenu={e => current && !pending && songMenu(e, [current], 0, "dock")}
         setTimer={seconds => api.setSleepTimer(seconds).then(setPlayer).catch(e => flash(String(e), true))}
         lyricsOpen={showLyrics} queueOpen={showQueue} control={control} changeQuality={changeQuality}

@@ -6,7 +6,7 @@ use lofty::probe::Probe;
 use music_model::{CachedEntry, PlayMode, PlayerStatus, Quality, StreamSource, Track};
 use music_storage::Storage;
 use reqwest::Client;
-use rodio::{Decoder, Player, Source};
+use rodio::{Player, Source};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -17,7 +17,15 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
+mod ape;
+#[cfg(windows)]
+mod asio;
+mod decoder;
+#[cfg(windows)]
+mod direct;
 mod effects;
+#[cfg(windows)]
+mod exclusive;
 mod output;
 mod progressive;
 pub use output::{OutputDevice, OutputPreference, OutputSelection};
@@ -163,9 +171,9 @@ fn cache_error(dir: &Path, error: io::Error) -> AudioError {
 }
 
 const MEMORY_PLAYBACK_LIMIT: u64 = 128 * 1024 * 1024;
-const MAX_VOLUME: f32 = 1.2;
+const MAX_VOLUME: f32 = 1.0;
 
-// Share the encoded bytes, not decoded PCM, across the player, gain scan and device switches.
+// Share the encoded bytes, not decoded PCM, across device switches.
 #[derive(Clone)]
 struct AudioBytes(Arc<Vec<u8>>);
 
@@ -254,14 +262,69 @@ pub enum QueueUpdate<'a> {
 
 enum AudioRequest {
     Play(Box<PlayFile>),
+    PlaybackChanged,
     Output {
-         select: Option<OutputPreference>,
+        select: Option<OutputPreference>,
         reply: mpsc::SyncSender<Result<OutputSelection>>,
     },
 }
 
+enum SourceData {
+    Mixed(progressive::Pcm),
+    #[cfg(windows)]
+    Direct(Arc<direct::Track>),
+}
+
+enum Sink {
+    Mixed(Player),
+    #[cfg(windows)]
+    Direct(Arc<direct::Track>),
+}
+
+impl Sink {
+    fn pause(&self) {
+        match self {
+            Self::Mixed(player) => player.pause(),
+            #[cfg(windows)]
+            Self::Direct(track) => track.paused.store(true, std::sync::atomic::Ordering::Release),
+        }
+    }
+
+    fn play(&self) {
+        match self {
+            Self::Mixed(player) => player.play(),
+            #[cfg(windows)]
+            Self::Direct(track) => track.paused.store(false, std::sync::atomic::Ordering::Release),
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Self::Mixed(player) => player.stop(),
+            #[cfg(windows)]
+            Self::Direct(_) => self.pause(),
+        }
+    }
+
+    fn empty(&self) -> bool {
+        match self {
+            Self::Mixed(player) => player.empty(),
+            #[cfg(windows)]
+            Self::Direct(track) => track.finished.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    fn set_volume(&self, volume: f32) {
+        match self {
+            Self::Mixed(player) => player.set_volume(volume),
+            #[cfg(windows)]
+            Self::Direct(track) => track.muted.store(volume == 0.0, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
 struct Prepared {
-    decoder: Box<dyn Source + Send>,
+    decoder: SourceData,
     gain: f32,
     status: PlayerStatus,
 }
@@ -287,10 +350,12 @@ struct SharedState {
     playback_error: Option<String>,
     pending_http: Option<tokio::sync::oneshot::Sender<()>>,
     preserve_position: bool,
-    raw_volume: bool,
+    normalize: bool,
     memory_playback: bool,
     status: PlayerStatus,
-    sink: Option<Arc<Player>>,
+    sink: Option<Arc<Sink>>,
+    direct: output::DirectOptions,
+    before_mute: Option<f32>,
     gain: f32,
     effects: Arc<effects::Controls>,
     file: Option<PlaybackFile>,
@@ -303,12 +368,15 @@ impl SharedState {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn signal(&self) -> Option<output::Signal> {
+        self.file.as_ref()?.progressive.as_ref().map(progressive::Playback::signal)
+    }
+
     fn position(&self) -> f64 {
-        self.sink.as_ref().map_or(self.status.position_sec, |sink| {
-            let pos = self.file.as_ref().and_then(|f| f.progressive.as_ref())
-                .map_or_else(|| sink.get_pos(), |p| p.clock.position());
-            clamp_position(pos.as_secs_f64(), self.status.duration_sec)
-        })
+        self.file.as_ref().and_then(|f| f.progressive.as_ref()).filter(|_| self.sink.is_some())
+            .map_or(self.status.position_sec, |p| {
+                clamp_position(p.clock.position().as_secs_f64(), self.status.duration_sec)
+            })
     }
 
     fn progress(&self) -> (f64, Option<u32>) {
@@ -330,6 +398,8 @@ impl SharedState {
         self.sink = None;
         self.file = None;
         self.status.playing = false;
+        self.status.output = Default::default();
+        self.status.direct = false;
         // The next Play must resolve a fresh source, just like a restored session.
         self.status.active_source = None;
         self.status.cached_offline = false;
@@ -351,6 +421,8 @@ impl SharedState {
         } else if empty {
             self.status.playing = false;
             self.status.position_sec = self.status.duration_sec;
+            self.status.output = Default::default();
+            self.status.direct = false;
             self.finished = !self.status.loading;
             self.sink = None;
             if !self.status.loading {
@@ -371,6 +443,8 @@ impl SharedState {
                     self.generation = self.generation.wrapping_add(1);
                     self.pending_http = None;
                     self.status.loading = false;
+                    self.status.pending_track = None;
+                    self.status.pending_seek_sec = None;
                 }
             }
             Some(SleepTimer::EndOfTrack) if self.finished => {}
@@ -492,7 +566,9 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new(cache_dir: impl AsRef<Path>, storage: Arc<Storage>) -> Result<Self> {
+        let output = output::Route::new(storage.clone())?;
         let state = Arc::new(Mutex::new(SharedState {
+            direct: output.options(),
             status: PlayerStatus {
                 volume: 0.85,
                 ..Default::default()
@@ -502,7 +578,6 @@ impl AudioEngine {
 
         let (tx, rx) = mpsc::channel();
         let thread_state = state.clone();
-        let output = output::Route::new(storage.clone())?;
 
         std::thread::Builder::new()
             .name("music1-audio".to_string())
@@ -583,11 +658,13 @@ impl AudioEngine {
         PlaybackFile::stage(&cache.current, &hash_key(key), ext, id)
     }
 
-    pub fn begin_play(&self, preserve_position: bool) -> u64 {
+    pub fn begin_play(&self, track: &Track, preserve_position: bool) -> u64 {
         let mut st = self.state.lock().unwrap();
         st.generation = st.generation.wrapping_add(1);
         st.pending_http = None;
         st.preserve_position = preserve_position;
+        st.status.pending_track = Some(track.clone());
+        st.status.pending_seek_sec = None;
         st.status.loading = true;
         st.finished = false;
         st.playback_error = None;
@@ -605,6 +682,8 @@ impl AudioEngine {
             return false;
         }
         st.status.loading = false;
+        st.status.pending_track = None;
+        st.status.pending_seek_sec = None;
         st.pending_http = None;
         st.changed();
         if st.sink.is_none() {
@@ -850,9 +929,12 @@ impl AudioEngine {
             let (mut file, entry, transfer) = self.stage_stream(Some(id), primary, stream).await?;
             let path = file.path.clone();
             if let Some(transfer) = transfer {
-                let normalize = !self.state.lock().unwrap().raw_volume;
+                let (normalize, direct) = {
+                    let st = self.state.lock().unwrap();
+                    (st.normalize, st.direct.clone())
+                };
                 let (playback, audio, complete) =
-                    transfer.prepare(&path, stream.quality, normalize).await?;
+                    transfer.prepare(&path, stream.quality, normalize, direct).await?;
                 file.progressive = Some(playback);
                 self.install(id, file, primary, &stream.resolved_from, audio)?;
                 if !stream.cacheable {
@@ -950,17 +1032,17 @@ impl AudioEngine {
         let st = self.state.lock().unwrap();
         st.check_pending(id)?;
         let preload = st.memory_playback && cached_offline;
+        let normalize = st.normalize;
+        let direct = st.direct.clone();
         drop(st);
         if preload {
             file.preload(MEMORY_PLAYBACK_LIMIT)?;
             self.state.lock().unwrap().check_pending(id)?;
         }
-        let decoder = open_decoder(&file.path, file.memory.clone())?;
-        let mut status = audio_properties(&file.path, &decoder, quality_hint);
-        status.cached_offline = cached_offline;
-        let normalize = !self.state.lock().unwrap().raw_volume;
-        let gain = estimate_safe_gain(open_decoder(&file.path, file.memory.clone())?, normalize)?;
-        let audio = Prepared { decoder: Box::new(decoder), gain, status };
+        let (playback, mut audio) = progressive::Input::from_file(&file)
+            .prepare(quality_hint, normalize, &direct)?;
+        audio.status.cached_offline = cached_offline;
+        file.progressive = Some(playback);
         self.install(id, file, primary, source, audio)
     }
 
@@ -982,6 +1064,7 @@ impl AudioEngine {
         status.current_track = Some(primary.clone());
         status.active_source = Some(source.to_owned());
         self.state.lock().unwrap().check_pending(id)?;
+        let timeout = if matches!(audio.decoder, SourceData::Mixed(_)) { 5 } else { 12 };
         let (reply, result) = mpsc::sync_channel(0);
         self.tx
             .send(AudioRequest::Play(Box::new(PlayFile {
@@ -992,7 +1075,7 @@ impl AudioEngine {
             })))
             .map_err(|_| AudioError::Device("音频线程已退出".into()))?;
         result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(timeout))
             .map_err(|e| AudioError::Device(format!("音频线程无响应: {e}")))?
     }
 
@@ -1002,6 +1085,7 @@ impl AudioEngine {
             sink.pause();
             st.status.playing = false;
             st.changed();
+            let _ = self.tx.send(AudioRequest::PlaybackChanged);
         }
     }
 
@@ -1011,6 +1095,7 @@ impl AudioEngine {
             sink.play();
             st.status.playing = true;
             st.changed();
+            let _ = self.tx.send(AudioRequest::PlaybackChanged);
         }
     }
 
@@ -1024,6 +1109,8 @@ impl AudioEngine {
         status.active_source = None;
         status.cached_offline = false;
         status.sleep_remaining_sec = None;
+        status.output = Default::default();
+        status.direct = false;
         status.position_sec = clamp_position(status.position_sec, status.duration_sec);
         status.volume = status.volume.clamp(0.0, MAX_VOLUME);
         st.status = status;
@@ -1034,11 +1121,14 @@ impl AudioEngine {
         let mut st = self.state.lock().unwrap();
         if let Some(sink) = st.sink.take() {
             sink.stop();
+            let _ = self.tx.send(AudioRequest::PlaybackChanged);
         }
         *st = SharedState {
             generation: st.generation.wrapping_add(1),
             revision: st.revision.wrapping_add(1),
-            raw_volume: st.raw_volume,
+            normalize: st.normalize,
+            direct: st.direct.clone(),
+            before_mute: st.before_mute,
             memory_playback: st.memory_playback,
             effects: st.effects.clone(),
             status: PlayerStatus {
@@ -1052,9 +1142,20 @@ impl AudioEngine {
 
     pub fn set_volume(&self, vol: f32) {
         let mut st = self.state.lock().unwrap();
-        let volume = vol.clamp(0.0, MAX_VOLUME);
-        if st.status.volume == volume {
+        let mut volume = vol.clamp(0.0, MAX_VOLUME);
+        if !volume.is_finite() || st.status.volume == volume {
             return;
+        }
+        if st.status.direct {
+            if volume == 0.0 {
+                st.before_mute = Some(st.status.volume);
+            } else if st.status.volume == 0.0 {
+                volume = st.before_mute.take().unwrap_or(volume);
+            } else {
+                return;
+            }
+        } else {
+            st.before_mute = None;
         }
         st.status.volume = volume;
         st.changed();
@@ -1064,7 +1165,7 @@ impl AudioEngine {
     }
 
     pub fn set_normalization(&self, enabled: bool) {
-        self.state.lock().unwrap().raw_volume = !enabled;
+        self.state.lock().unwrap().normalize = enabled;
     }
 
     pub fn set_fade(&self, enabled: bool) {
@@ -1079,13 +1180,18 @@ impl AudioEngine {
         self.state.lock().unwrap().effects.set_effect(preset)
     }
 
-    /// Speed changes pitch by the same factor; positions remain in track seconds.
-    pub fn set_speed(&self, speed: f32) -> Result<()> {
-        self.state.lock().unwrap().effects.set_speed(speed)
-    }
-
     pub fn seek(&self, position_sec: f64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if !position_sec.is_finite() {
+            return Err(AudioError::Rejected("无效的播放时间".into()));
+        }
+        // The old sink stays live until a replacement is ready. Never send the new
+        // track's seek to that sink, and let another click supersede this target.
+        if st.status.pending_track.is_some() {
+            st.status.pending_seek_sec = Some(position_sec.max(0.0));
+            st.changed();
+            return Ok(());
+        }
         if st.sink.is_none()
             && st.status.current_track.is_some()
             && st.status.active_source.is_none()
@@ -1094,20 +1200,13 @@ impl AudioEngine {
             st.changed();
             return Ok(());
         }
-        let sink = st
-            .sink
-            .clone()
+        let playback = st.file.as_ref().and_then(|file| file.progressive.as_ref())
             .ok_or_else(|| AudioError::Rejected("当前没有正在播放的歌曲".into()))?;
         let position = clamp_position(position_sec, st.status.duration_sec);
-        drop(st);
         let time = Duration::try_from_secs_f64(position)
             .map_err(|_| AudioError::Rejected("无效的播放时间".into()))?;
-        sink.try_seek(time)
-            .map_err(|e| AudioError::Rejected(format!("无法跳转播放进度：{e}")))?;
-        let mut st = self.state.lock().unwrap();
-        if st.sink.as_ref().is_some_and(|active| Arc::ptr_eq(active, &sink)) {
-            st.changed();
-        }
+        playback.clock.request_seek(time);
+        st.changed();
         Ok(())
     }
 
@@ -1195,34 +1294,61 @@ fn clamp_position(seconds: f64, duration: f64) -> f64 {
     }
 }
 
-fn audio_properties(
-    path: &Path,
-    decoder: &Decoder<AudioInput>,
-    hint: Option<Quality>,
-) -> PlayerStatus {
-    properties(path, decoder, hint, Probe::open(path).ok(), None)
+struct AudioInfo {
+    rate: u32,
+    depth: Option<u8>,
+    duration: Option<Duration>,
+}
+
+impl From<&decoder::Decoded> for AudioInfo {
+    fn from(decoder: &decoder::Decoded) -> Self {
+        Self {
+            rate: decoder.dsd_rate.unwrap_or_else(|| decoder.source.sample_rate().get()),
+            depth: decoder.depth,
+            duration: decoder.source.total_duration(),
+        }
+    }
 }
 
 fn properties<R: Read + Seek>(
     path: &Path,
-    decoder: &impl Source,
+    info: AudioInfo,
     hint: Option<Quality>,
     probe: Option<Probe<R>>,
     length: Option<u64>,
 ) -> PlayerStatus {
-    let tagged = probe
-        .and_then(|probe| probe.guess_file_type().ok())
-        .and_then(|probe| {
-            probe
-                .options(ParseOptions::new().read_tags(false))
-                .read()
-                .ok()
+    let mut format = path.extension().and_then(|s| s.to_str()).map(str::to_ascii_uppercase);
+    let properties = probe.and_then(|p| p.guess_file_type().ok()).and_then(|probe| {
+        let options = ParseOptions::new().read_tags(false);
+        if probe.file_type() == Some(FileType::WavPack) {
+            let audio = lofty::wavpack::WavPackFile::read_from(&mut probe.into_inner(), options).ok()?;
+            let props = *audio.properties();
+            format = Some(if props.is_lossless() { "WAVPACK" } else { "WAVPACK HYBRID" }.into());
+            return Some(props.into());
+        }
+        if probe.file_type() == Some(FileType::Mp4) {
+            use lofty::mp4::{Mp4Codec, Mp4File};
+            let audio = Mp4File::read_from(&mut probe.into_inner(), options).ok()?;
+            format = Some(match audio.properties().codec() {
+                Mp4Codec::ALAC => "ALAC",
+                Mp4Codec::FLAC => "FLAC",
+                _ => "M4A",
+            }.into());
+            return Some(audio.properties().clone().into());
+        }
+        let audio = probe.options(options).read().ok()?;
+        format = Some(match audio.file_type() {
+            FileType::Mpeg if matches!(format.as_deref(), Some("MP1" | "MP2")) => format.take()?,
+            FileType::Mpeg => "MP3".into(),
+            FileType::Vorbis => "OGG".into(),
+            kind => format!("{kind:?}").to_ascii_uppercase(),
         });
-    let props = tagged.as_ref().map(|audio| audio.properties());
-    let duration = props
-        .map(|p| p.duration())
+        Some(audio.properties().clone())
+    });
+    let props = properties.as_ref();
+    let duration = info.duration
         .filter(|d| !d.is_zero())
-        .or_else(|| decoder.total_duration())
+        .or_else(|| props.map(|p| p.duration()))
         .unwrap_or_default()
         .as_secs_f64();
     let bitrate = props
@@ -1235,38 +1361,21 @@ fn properties<R: Read + Seek>(
             let bytes = length.or_else(|| path.metadata().ok().map(|m| m.len()))?;
             Some((bytes as f64 * 0.008 / duration).round() as u32)
         });
-    let sample_rate = props
-        .and_then(|p| p.sample_rate())
-        .filter(|&r| r > 0)
-        .unwrap_or_else(|| decoder.sample_rate().get());
-    let depth = props.and_then(|p| p.bit_depth()).filter(|&b| b > 0);
-    let format = match tagged.as_ref().map(|audio| audio.file_type()) {
-        Some(FileType::Mpeg) => Some("MP3".into()),
-        Some(FileType::Mp4) => Some("M4A".into()),
-        Some(FileType::Vorbis) => Some("OGG".into()),
-        Some(kind) => Some(format!("{kind:?}").to_ascii_uppercase()),
-        None => path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_uppercase),
+    let sample_rate = info.rate;
+    let depth = info.depth.or_else(|| props.and_then(|p| p.bit_depth()).filter(|&b| b > 0));
+    let lossless = match format.as_deref() {
+        Some("FLAC" | "WAV" | "WAVE" | "W64" | "AIF" | "AIFF" | "AIFC" | "APE" | "WAVPACK" | "ALAC" | "TTA" | "DSF" | "DFF") => true,
+        Some("MKA" | "CAF" | "AU" | "SND" | "WMA" | "WV") => info.depth.is_some(),
+        _ => false,
     };
-    let quality = match format.as_deref() {
-        Some("FLAC" | "WAV" | "AIFF" | "APE" | "WAVPACK" | "ALAC") => {
-            Some(if depth.is_some_and(|d| d > 16) || sample_rate > 48000 {
-                Quality::HiRes
-            } else {
-                Quality::Lossless
-            })
-        }
-        _ => bitrate
-            .map(|b| {
-                if b >= 192 {
-                    Quality::High
-                } else {
-                    Quality::Standard
-                }
-            })
-            .or(hint),
+    let quality = if lossless {
+        Some(if depth.is_some_and(|d| d > 16) || sample_rate > 48000 {
+            Quality::HiRes
+        } else {
+            Quality::Lossless
+        })
+    } else {
+        bitrate.map(|b| if b >= 192 { Quality::High } else { Quality::Standard }).or(hint)
     };
     PlayerStatus {
         duration_sec: duration,
@@ -1282,6 +1391,7 @@ fn properties<R: Read + Seek>(
 enum AudioInput {
     Disk(BufReader<File>),
     Memory(Cursor<AudioBytes>),
+    Range(BufReader<progressive::Reader>),
 }
 
 impl Read for AudioInput {
@@ -1289,6 +1399,7 @@ impl Read for AudioInput {
         match self {
             Self::Disk(file) => file.read(buf),
             Self::Memory(cursor) => cursor.read(buf),
+            Self::Range(reader) => reader.read(buf),
         }
     }
 }
@@ -1298,25 +1409,9 @@ impl Seek for AudioInput {
         match self {
             Self::Disk(file) => file.seek(pos),
             Self::Memory(cursor) => cursor.seek(pos),
+            Self::Range(reader) => reader.seek(pos),
         }
     }
-}
-
-fn open_decoder(path: &Path, memory: Option<AudioBytes>) -> Result<Decoder<AudioInput>> {
-    let (len, input) = match memory {
-        Some(bytes) => (bytes.0.len() as u64, AudioInput::Memory(Cursor::new(bytes))),
-        None => {
-            let file = File::open(path)?;
-            (file.metadata()?.len(), AudioInput::Disk(BufReader::new(file)))
-        }
-    };
-    // Symphonia needs the byte length for accurate duration and FLAC seeking.
-    Decoder::builder()
-        .with_data(input)
-        .with_byte_len(len)
-        .with_seekable(true)
-        .build()
-        .map_err(|e| AudioError::Rejected(format!("音频解码失败: {e}")))
 }
 
 fn install_playback(request: PlayFile, state: &Mutex<SharedState>, output: &mut output::Route) {
@@ -1325,24 +1420,12 @@ fn install_playback(request: PlayFile, state: &Mutex<SharedState>, output: &mut 
     let prepare = || {
         let st = state.lock().unwrap();
         st.check_pending(id)?;
-        let resume = st.resume_at(&status);
         let effects = st.effects.clone();
         drop(st);
-        let next = output.prepare_playback()?;
-        let device = next.as_ref().or(output.active.as_ref()).unwrap();
-        let sink = effects.player(
-            device.stream.mixer(),
-            decoder.amplify(gain),
-            status.duration_sec,
-            file.progressive.as_ref().map(|p| p.clock.clone()),
-        );
-        if let Some((pos, _)) = resume.filter(|(pos, _)| !pos.is_zero()) {
-            sink.try_seek(pos)
-                .map_err(|e| AudioError::Rejected(format!("恢复播放进度失败: {e}")))?;
-        }
-        Ok((sink, resume, next))
+        let playback = file.progressive.as_ref().unwrap();
+        output.attach(playback, decoder, gain, status.duration_sec, effects)
     };
-    let (sink, resume, next) = match prepare() {
+    let (sink, next) = match prepare() {
         Ok(ready) => ready,
         Err(error) => {
             let _ = reply.send(Err(error));
@@ -1354,6 +1437,18 @@ fn install_playback(request: PlayFile, state: &Mutex<SharedState>, output: &mut 
     if let Err(error) = st.check_pending(id) {
         let _ = reply.send(Err(error));
         return;
+    }
+    // Read the last target only now: opening the device can race another seek.
+    let resume = st.resume_at(&status);
+    let target = st.status.pending_seek_sec
+        .map(|sec| clamp_position(sec, status.duration_sec))
+        .or_else(|| resume.map(|(pos, _)| pos.as_secs_f64()));
+    if let Some(sec) = target.filter(|&s| s > 0.0) {
+        let Ok(pos) = Duration::try_from_secs_f64(sec) else {
+            let _ = reply.send(Err(AudioError::Rejected("无效的播放时间".into())));
+            return;
+        };
+        file.progressive.as_ref().unwrap().clock.request_seek(pos);
     }
     if reply.send(Ok(())).is_err() {
         return;
@@ -1371,6 +1466,11 @@ fn install_playback(request: PlayFile, state: &Mutex<SharedState>, output: &mut 
     if status.playing {
         sink.play();
     }
+    if let Some(device) = next {
+        output.active = Some(device);
+    }
+    status.output = output.current();
+    status.direct = !matches!(sink, Sink::Mixed(_));
     st.status = status;
     st.sink = Some(Arc::new(sink));
     st.gain = gain;
@@ -1378,10 +1478,6 @@ fn install_playback(request: PlayFile, state: &Mutex<SharedState>, output: &mut 
     st.finished = false;
     st.active_generation = id;
     st.changed();
-    drop(st);
-    if let Some(device) = next {
-        output.active = Some(device);
-    }
 }
 
 fn run_audio_thread(
@@ -1393,6 +1489,7 @@ fn run_audio_thread(
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(AudioRequest::Play(request)) => install_playback(*request, &state, &mut output),
+            Ok(AudioRequest::PlaybackChanged) => output.follow_device(&state, false),
             Ok(AudioRequest::Output { select, reply }) => {
                 let _ = reply.send(output.selection(&state, select));
             }
@@ -1400,41 +1497,21 @@ fn run_audio_thread(
                 let mut st = state.lock().unwrap();
                 st.poll_playback();
                 st.expire_sleep(Instant::now());
-                let idle = st.sink.is_none();
                 drop(st);
                 ticks = ticks.wrapping_add(1);
-                if idle {
-                    output.release();
-                } else if ticks % 6 == 0 {
-                    output.follow_device(&state);
-                }
+                output.follow_device(&state, ticks % 6 == 0);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-fn estimate_safe_gain(mut decoder: impl Source, normalize: bool) -> Result<f32> {
-    if decoder.next().is_none() {
-        return Err(AudioError::Rejected("音频内容为空".into()));
-    }
-    if !normalize {
-        return Ok(1.0);
-    }
-    let rate = decoder.sample_rate().get() as usize;
-    let ch = decoder.channels().get() as usize;
-    let skip_samples = if decoder.try_seek(Duration::from_secs(8)).is_ok() {
-        0
-    } else {
-        rate * ch * 8
-    };
-    Ok(sample_gain(decoder.skip(skip_samples).take(rate * ch * 3)))
-}
-
 fn sample_gain(samples: impl Iterator<Item = f32>) -> f32 {
     let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
     let mut count = 0usize;
     for sample in samples {
+        peak = peak.max(sample.abs());
         let s = sample as f64;
         sum_sq += s * s;
         count += 1;
@@ -1446,8 +1523,8 @@ fn sample_gain(samples: impl Iterator<Item = f32>) -> f32 {
     if rms < 0.005 {
         return 1.0;
     }
-    let target = 0.14 / rms;
-    (target as f32).clamp(0.65, 1.25)
+    let target = (0.18 / rms) as f32;
+    target.clamp(0.85, 1.25).min(1.0 / peak)
 }
 
 fn check_duration(track: &Track, seconds: f64) -> Result<()> {
@@ -1461,11 +1538,11 @@ fn check_duration(track: &Track, seconds: f64) -> Result<()> {
 }
 
 fn verify_download(path: &Path, track: &Track) -> Result<()> {
-    let mut decoder = open_decoder(path, None)?;
-    if decoder.next().is_none() {
-        return Err(AudioError::Rejected("音频内容为空".into()));
+    let mut decoder = progressive::Input::from_file(&PlaybackFile::existing(path.to_owned())).decode()?;
+    if decoder.source.next().is_none() {
+        return Err(AudioError::Rejected(decoder.failure.get().cloned().unwrap_or_else(|| "音频内容为空".into())));
     }
-    check_duration(track, audio_properties(path, &decoder, None).duration_sec)
+    check_duration(track, properties(path, (&decoder).into(), None, Probe::open(path).ok(), None).duration_sec)
 }
 
 fn hash_key(key: &str) -> String {

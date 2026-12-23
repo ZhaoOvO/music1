@@ -36,7 +36,7 @@ async function start() {
       await listen<number>("volume-level", ({ payload }) => {
         const Icon = payload ? Volume2 : VolumeX;
         root.render(<><Theme /><output className="volume-feedback tabular" aria-label="音量">
-          <Icon size={19} /><span><i style={{ width: `${payload / 1.2}%` }} /></span>{payload}%
+          <Icon size={19} /><span><i style={{ width: `${payload}%` }} /></span>{payload}%
         </output></>);
       });
       return;

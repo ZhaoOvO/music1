@@ -47,10 +47,16 @@ pub type Result<T> = std::result::Result<T, ScriptError>;
 const PUBLIC_CATALOG: &str = include_str!("../../../plugins/catalogs.js");
 // Only exact copies of a previously bundled script are eligible for automatic updates.
 const BUILTIN_PLUGINS: &[(&str, &str, &[&str])] = &[
-    ("kugou", include_str!("../../../plugins/kugou.js"), &["ffe9a0ca5e46679c0f56d23fc1f1724fd555c62d95e5d573fee4d89dbefc0c96"]),
-    ("migu", include_str!("../../../plugins/migu.js"), &[]),
+    ("kugou", include_str!("../../../plugins/kugou.js"), &[
+        "ffe9a0ca5e46679c0f56d23fc1f1724fd555c62d95e5d573fee4d89dbefc0c96",
+        "c9da285486a0b4090357db10f6b0c94c4af23199581172485587cb1b5d75c764",
+    ]),
+    ("migu", include_str!("../../../plugins/migu.js"), &["010666c9e8e79f67c0cb66a8206827fc3a430e030ee5901e0cd74ef1ec7527d3"]),
     ("qianqian", include_str!("../../../plugins/qianqian.js"), &["2dec8ce164ffa4100092a7fb0adc311c1d70281f468fa7b35a55917e4933dd55"]),
-    ("fivesing", include_str!("../../../plugins/fivesing.js"), &["085677ef9b6d6a61f8ae6c1159668cf2d72e94fccc0725fa78e32e7280319579"]),
+    ("fivesing", include_str!("../../../plugins/fivesing.js"), &[
+        "085677ef9b6d6a61f8ae6c1159668cf2d72e94fccc0725fa78e32e7280319579",
+        "cc4d08c41cee2ad780f3ee38cee50d0c430e623957cc6266ee1477539336f2b0",
+    ]),
     ("joox", include_str!("../../../plugins/joox.js"), &[]),
     ("jamendo", include_str!("../../../plugins/jamendo.js"), &[]),
     ("spotify", include_str!("../../../plugins/spotify.js"), &[]),
@@ -102,7 +108,8 @@ const BUILTIN_PLUGINS: &[(&str, &str, &[&str])] = &[
         &["1dd015c5dc8f9353c31908b119310a362be7e36be79dd8e9216354074853bee9",
           "3949c1bedbb80f17b0d3b773ee6f19b4ecccdd024957c5364f973fd4ed52e18a",
           "d93f18128027e67c91bed336f63245039bae8bba56e701217f094d2e5d8b5287",
-          "0b04c35c2f109b3f984942ce87e0140f1f65c46eb12ed06ca101604afb025d92"],
+          "0b04c35c2f109b3f984942ce87e0140f1f65c46eb12ed06ca101604afb025d92",
+          "a9afa800217d06f95dd41d6c255264a400dd87f576d739885172477350d26d99"],
     ),
     (
         "qq",
@@ -133,7 +140,8 @@ const BUILTIN_PLUGINS: &[(&str, &str, &[&str])] = &[
         "qishui",
         include_str!("../../../plugins/qishui.js"),
         &["81bf86c1658201c02420d3a2ec0727b4640ff20d4bd3df4ef44579bfaa5e7014",
-          "21edcd2ab47a1d8ba465b36f84fd55b7f10bb1bca4f91bfda99d87a18b70cc8b"],
+          "21edcd2ab47a1d8ba465b36f84fd55b7f10bb1bca4f91bfda99d87a18b70cc8b",
+          "48ce2b258f0d4311016a76a7bd48a78184262d5b87def78e059d033b8900e963"],
     ),
 ];
 

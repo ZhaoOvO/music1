@@ -180,7 +180,12 @@
   font-weight: 700;
 }
 
-.lyrics-lines button span {
+.lyrics-lines .lyric-run {
+  --unsung: var(--text-main);
+  white-space: pre-wrap;
+}
+
+.lyrics-lines .lyric-translation {
   display: block;
   margin-top: 4px;
   font-size: 0.84em;
@@ -343,11 +348,10 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
 .desktop-verse.reverse { flex-direction: column-reverse; }
 .desktop-verse.vertical {
   writing-mode: vertical-rl;
-  text-orientation: upright;
+  text-orientation: mixed;
   height: 100%;
   padding: 14px 7px;
   gap: 2px;
-  letter-spacing: .055em;
   justify-self: end;
 }
 .portrait .verse-preview .desktop-verse { justify-self: center; }
@@ -359,16 +363,19 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
 }
 .desktop-verse:not(.reverse) .verse-line + .verse-line,
 .desktop-verse.reverse .verse-line:first-child { text-align: var(--verse-second); }
-.verse-line > span { display: block; inline-size: max-content; min-inline-size: 100%; padding-inline: 5px; }
+.verse-line > span { position: relative; display: block; inline-size: max-content; min-inline-size: 100%; padding-inline: 5px; }
 .verse-line + .verse-line, .lyric-word { color: var(--unsung); }
-.lyric-word { position: relative; display: inline-block; }
+.lyric-word { position: relative; display: inline-block; max-inline-size: 100%; }
 .lyric-word > span {
   position: absolute;
   inset: 0;
   color: var(--lyrics-highlight);
   text-shadow: none;
   -webkit-text-stroke: 0;
+  clip-path: inset(0 calc(100% - var(--sung, 0%)) 0 0);
+  user-select: none;
 }
+.vertical .lyric-word > span { clip-path: inset(0 0 calc(100% - var(--sung, 0%)) 0); }
 @media (max-height: 596px) {
   .portrait .desktop-tools .icon-btn { height: 26px; }
   .portrait .desktop-tools > span { height: 24px; }
@@ -387,6 +394,4 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
   .lyrics-lines { scroll-behavior: smooth; }
   .lyrics-lines button { transition: color 160ms ease; }
   .desktop-tools { transition: opacity 150ms ease; }
-  .lyric-word > span { transition: clip-path 95ms linear; }
-  .verse-line > span { transition: transform 95ms linear; }
 }

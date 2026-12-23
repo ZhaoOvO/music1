@@ -107,14 +107,34 @@ export interface PlayOptions {
   refresh?: boolean;
 }
 
+export interface OutputFormat {
+  rate: number;
+  channels: number;
+  sample: string;
+}
+
+export interface OutputStatus {
+  active: string | null;
+  format: OutputFormat | null;
+  bufferFrames: number | null;
+  exclusive: boolean;
+  bitPerfect: boolean;
+  dsdDriver: string | null;
+  usingFallback: boolean;
+}
+
 export interface PlayerStatus {
   current_track: Track | null;
+  pending_track?: Track;
+  pending_seek_sec?: number;
   active_source: string | null;
   quality: Quality | null;
   format: string | null;
   sample_rate_hz: number | null;
   bitrate_kbps: number | null;
   bit_depth: number | null;
+  output?: OutputStatus;
+  direct: boolean;
   play_mode: "list" | "single" | "shuffle";
   sleep_remaining_sec: number | null;
   loading: boolean;
@@ -158,7 +178,7 @@ export interface LibraryHistory {
 export interface InitialProfile {
   pid: number;
   dir: string;
-  prefs: { preset: string; speed: number; options: Record<string, number> };
+  prefs: { preset: string; options: Record<string, number> };
   history: LibraryHistory | null;
 }
 

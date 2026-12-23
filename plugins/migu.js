@@ -77,6 +77,6 @@ globalThis.plugin = {
     const path = track.extra?.lrc_path;
     if (!filePath.test(path)) return { lrc: "" };
     const resp = host.http({ url: files + path, headers, anonymous: true, timeout_ms: 3500 });
-    return { lrc: resp.status === 200 && /\[\d+:\d+/.test(resp.body) ? resp.body : "" };
+    return { lrc: resp.status === 200 && /\[\d+:\d+|\[\d+,\d+\]<\d+,\d+,\d+>/.test(resp.body) ? resp.body : "" };
   },
 };

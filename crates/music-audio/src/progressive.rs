@@ -1,12 +1,12 @@
-use super::{properties, AudioError, Prepared, Result, GIB};
+use super::{decoder, output::DirectOptions, properties, AudioBytes, AudioError, AudioInput, PlaybackFile, Prepared, Result, SourceData, GIB};
 use lofty::probe::Probe;
-use music_model::{Quality, StreamSource};
+use music_model::{PlayerStatus, Quality, StreamSource};
 use reqwest::{header, Client, RequestBuilder, Response, StatusCode};
-use rodio::{source::SeekError, ChannelCount, Decoder, SampleRate, Source};
+use rodio::{source::SeekError, ChannelCount, SampleRate, Source};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -173,7 +173,7 @@ impl Ranges {
 
 // The decoder and metadata probe each have their own file cursor. The sparse file length
 // is never evidence that a byte is present, even after a seek to the last block.
-struct Reader {
+pub(super) struct Reader {
     ranges: Arc<Ranges>,
     file: File,
     pos: u64,
@@ -183,15 +183,6 @@ struct Reader {
 impl Reader {
     fn open(path: &Path, ranges: &Arc<Ranges>, probe: bool) -> io::Result<Self> {
         Ok(Self { ranges: ranges.clone(), file: File::open(path)?, pos: 0, probe })
-    }
-
-    fn decoder(path: &Path, ranges: &Arc<Ranges>) -> Result<Decoder<Self>> {
-        Decoder::builder()
-            .with_data(Self::open(path, ranges, false)?)
-            .with_byte_len(ranges.len)
-            .with_seekable(true)
-            .build()
-            .map_err(|e| AudioError::Rejected(format!("音频解码失败: {e}")))
     }
 }
 
@@ -280,67 +271,191 @@ impl Transfer {
         path: &Path,
         quality: Quality,
         normalize: bool,
+        direct: DirectOptions,
     ) -> Result<(Playback, Prepared, JoinHandle<Result<()>>)> {
-        let ranges = self.guard.ranges.clone();
-        let path = path.to_owned();
-        let (format, clock, audio) = tokio::task::spawn_blocking(move || {
-            let mut decoder = Reader::decoder(&path, &ranges)?;
-            let probe = Probe::new(BufReader::new(Reader::open(&path, &ranges, true)?));
-            let status = properties(&path, &decoder, Some(quality), Some(probe), Some(ranges.len));
-            let format = Format {
-                channels: decoder.channels(),
-                rate: decoder.sample_rate(),
-                duration: decoder.total_duration(),
-            };
-            // Reuse the first decoded samples for normalization rather than forcing a seek at startup.
-            let channels = usize::from(format.channels.get());
-            let frames = (format.rate.get() as usize / 2).clamp(1, 65536 / channels);
-            let count = frames * channels;
-            let mut samples = Vec::with_capacity(count);
-            samples.extend(decoder.by_ref().take(count));
-            if samples.is_empty() {
-                return Err(AudioError::Rejected("音频内容为空".into()));
-            }
-            let gain = if normalize { super::sample_gain(samples.iter().copied()) } else { 1.0 };
-            let pcm = format.source(samples, Duration::ZERO, move || Ok(decoder))?;
-            let clock = pcm.clock.clone();
-            Ok::<_, AudioError>((format, clock, Prepared { decoder: Box::new(pcm), gain, status }))
+        let input = Input { path: path.to_owned(), ranges: Some(self.guard.ranges.clone()), memory: None };
+        let (mut playback, audio) = tokio::task::spawn_blocking(move || {
+            input.prepare(Some(quality), normalize, &direct)
         }).await.map_err(io::Error::other)??;
-        Ok((Playback { guard: self.guard, format, clock }, audio, self.task))
+        playback.guard = Some(self.guard);
+        Ok((playback, audio, self.task))
+    }
+}
+
+pub(super) struct Input {
+    path: PathBuf,
+    memory: Option<AudioBytes>,
+    ranges: Option<Arc<Ranges>>,
+}
+
+impl Input {
+    pub fn from_file(file: &PlaybackFile) -> Self {
+        Self {
+            path: file.path.clone(),
+            memory: file.memory.clone(),
+            ranges: file.progressive.as_ref().and_then(|p| p.guard.as_ref()).map(|g| g.ranges.clone()),
+        }
+    }
+
+    fn open(&self, probe: bool) -> io::Result<AudioInput> {
+        if let Some(ranges) = &self.ranges {
+            return Ok(AudioInput::Range(BufReader::new(Reader::open(&self.path, ranges, probe)?)));
+        }
+        Ok(match &self.memory {
+            Some(bytes) => AudioInput::Memory(std::io::Cursor::new(bytes.clone())),
+            None => AudioInput::Disk(BufReader::new(File::open(&self.path)?)),
+        })
+    }
+
+    pub fn decode(&self) -> Result<decoder::Decoded> {
+        let len = if let Some(ranges) = &self.ranges {
+            ranges.len
+        } else if let Some(memory) = &self.memory {
+            memory.0.len() as u64
+        } else {
+            self.path.metadata()?.len()
+        };
+        decoder::decode(&self.path, len, || self.open(false))
+    }
+
+    pub fn prepare(&self, hint: Option<Quality>, normalize: bool, direct: &DirectOptions) -> Result<(Playback, Prepared)> {
+        let status = |info| properties(
+            &self.path, info, hint, self.open(true).ok().map(Probe::new), self.ranges.as_ref().map(|r| r.len),
+        );
+        #[cfg(windows)]
+        if direct.bit_perfect || direct.dsd_driver.is_some() {
+            use karbon_audio::decoder::{open_audio_decoder_from, SampleFormat};
+            match open_audio_decoder_from(Box::new(self.open(false)?), Default::default()) {
+                Ok(decoder) => {
+                    let spec = decoder.spec();
+                    let depth = match spec.format {
+                        SampleFormat::Dsd if direct.dsd_driver.is_some() => Some(1),
+                        SampleFormat::Int { bits } if direct.bit_perfect => Some(bits),
+                        _ => None,
+                    };
+                    if let Some(bits) = depth {
+                        let format = Format {
+                            channels: ChannelCount::new(spec.channels).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?,
+                            rate: SampleRate::new(spec.sample_rate).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?,
+                            duration: decoder.estimated_total_frames().and_then(|n| {
+                                Duration::try_from_secs_f64(n as f64 / f64::from(spec.sample_rate)).ok()
+                            }),
+                        };
+                        let status = status(super::AudioInfo { rate: spec.sample_rate, depth: Some(bits), duration: format.duration });
+                        let clock = Arc::new(Clock::default());
+                        let track = super::direct::Track::new(decoder, clock.clone())?;
+                        let audio = Prepared { decoder: SourceData::Direct(track), gain: 1.0, status };
+                        return Ok((Playback { guard: None, format, clock }, audio));
+                    }
+                }
+                Err(e) => {
+                    let mut head = [0; 4];
+                    self.open(false)?.read_exact(&mut head)?;
+                    if (direct.dsd_driver.is_some() && matches!(&head, b"DSD " | b"FRM8"))
+                        || (direct.bit_perfect && matches!(&head, b"fLaC" | b"MAC " | b"RIFF" | b"FORM" | b"wvpk" | b"TTA1"))
+                    {
+                        return Err(AudioError::Device(format!("无法解码直通音源，请检查文件或关闭直通：{e}")));
+                    }
+                }
+            }
+        }
+        let decoder = self.decode()?;
+        let status = status((&decoder).into());
+        Playback::local(decoder, status, normalize)
     }
 }
 
 pub(super) struct Playback {
-    guard: Guard,
+    guard: Option<Guard>,
     format: Format,
     pub clock: Arc<Clock>,
 }
 
 impl Playback {
-    pub(super) fn failure(&self) -> Option<&String> {
-        self.guard.ranges.failure.get().or_else(|| self.clock.failure.get())
+    pub(super) fn local(mut decoder: decoder::Decoded, status: PlayerStatus, normalize: bool) -> Result<(Self, Prepared)> {
+        let format = Format {
+            channels: decoder.source.channels(),
+            rate: decoder.source.sample_rate(),
+            duration: decoder.source.total_duration(),
+        };
+        // Keep complete frames and reuse the validated prefix instead of decoding twice.
+        let channels = usize::from(format.channels.get());
+        let frames = (format.rate.get() as usize / if normalize { 2 } else { 20 }).clamp(1, 65536 / channels);
+        let count = frames * channels;
+        let mut samples = Vec::with_capacity(count);
+        samples.extend(decoder.source.by_ref().take(count));
+        if let Some(error) = decoder.failure.get() {
+            return Err(AudioError::Rejected(error.clone()));
+        }
+        if samples.is_empty() {
+            return Err(AudioError::Rejected("音频内容为空".into()));
+        }
+        let gain = if normalize { super::sample_gain(samples.iter().copied()) } else { 1.0 };
+        let pcm = format.source(samples, Duration::ZERO, move || Ok(decoder))?;
+        let clock = pcm.clock.clone();
+        Ok((Self { guard: None, format, clock }, Prepared { decoder: SourceData::Mixed(pcm), gain, status }))
     }
 
-    pub(super) fn reopen(&self, path: &Path) -> Result<Pcm> {
-        let path = path.to_owned();
-        let ranges = self.guard.ranges.clone();
-        self.format.source(Vec::new(), self.clock.position(), move || Reader::decoder(&path, &ranges))
+    pub(super) fn failure(&self) -> Option<&String> {
+        self.guard.as_ref().and_then(|g| g.ranges.failure.get()).or_else(|| self.clock.failure.get())
+    }
+
+    pub(super) fn signal(&self) -> super::output::Signal {
+        // Stereo endpoints normally reject a one-channel WASAPI exclusive stream.
+        super::output::Signal {
+            rate: self.format.rate,
+            channels: self.format.channels.max(ChannelCount::new(2).unwrap()),
+        }
+    }
+
+    pub(super) fn reopen(&self, path: &Path, memory: Option<AudioBytes>) -> Result<Pcm> {
+        let input = Input {
+            path: path.to_owned(), memory, ranges: self.guard.as_ref().map(|g| g.ranges.clone()),
+        };
+        self.format.source(Vec::new(), self.clock.position(), move || input.decode())
+    }
+
+    pub fn replace(&mut self, mut next: Playback) {
+        next.guard = self.guard.take();
+        *self = next;
     }
 }
 
 // Each output has its own clock: a retiring decoder must not update its replacement.
 #[derive(Default)]
 pub(super) struct Clock {
-    position: AtomicU64,
-    seek_from: AtomicU64,
+    pub position: AtomicU64,
+    requested: AtomicU64,
+    pub seek_from: AtomicU64,
+    pub seek_to: AtomicU64,
+    pub serial: AtomicU64,
     pub buffering: AtomicBool,
-    failure: OnceLock<String>,
+    pub failure: OnceLock<String>,
 }
 
 impl Clock {
+    // No render callback is running while the exclusive device is released.
+    // Keep the latest seek on the track so a replacement decoder also sees it.
+    pub(super) fn request_seek(&self, time: Duration) {
+        self.requested.store((time.as_nanos() as u64).saturating_add(1), Release);
+    }
+
+    pub(super) fn pending_seek(&self) -> Option<Duration> {
+        self.requested.load(Acquire).checked_sub(1).map(Duration::from_nanos)
+    }
+
+    pub(super) fn finish_seek(&self, time: Duration, result: Result<(), SeekError>) {
+        if let Err(error) = result {
+            let _ = self.failure.set(format!("无法跳转播放进度：{error}"));
+        }
+        let _ = self.requested.compare_exchange(time.as_nanos() as u64 + 1, 0, Release, Relaxed);
+    }
+
     pub(super) fn position(&self) -> Duration {
-        let pos = if self.failure.get().is_some() { &self.seek_from } else { &self.position };
-        Duration::from_nanos(pos.load(Relaxed))
+        self.pending_seek().unwrap_or_else(|| {
+            let pos = if self.failure.get().is_some() { &self.seek_from } else { &self.position };
+            Duration::from_nanos(pos.load(Relaxed))
+        })
     }
 }
 
@@ -353,7 +468,6 @@ struct Format {
 
 struct Packet {
     serial: u64,
-    seek: Duration,
     samples: Vec<f32>,
 }
 
@@ -362,7 +476,6 @@ pub(super) struct Pcm {
     pub clock: Arc<Clock>,
     free: mpsc::SyncSender<Packet>,
     ready: mpsc::Receiver<Packet>,
-    serial: Arc<AtomicU64>,
     packet: Packet,
     offset: usize,
     frame: u64,
@@ -372,23 +485,22 @@ pub(super) struct Pcm {
 impl Format {
     // Only the dedicated worker touches the decoder. Both queues share a fixed pool;
     // a paused device cannot cause an unbounded backlog of decoded Hi-Res samples.
-    fn source<S: Source>(
+    fn source(
         &self,
         initial: Vec<f32>,
         pos: Duration,
-        open: impl FnOnce() -> Result<S> + Send + 'static,
+        open: impl FnOnce() -> Result<decoder::Decoded> + Send + 'static,
     ) -> Result<Pcm> {
         const SLOTS: usize = 16;
         let channels = self.channels.get() as usize;
         let count = (self.rate.get() as usize / 20).clamp(1, (32768 / channels).max(1)) * channels;
         let (free, requests) = mpsc::sync_channel::<Packet>(SLOTS);
         let (output, ready) = mpsc::sync_channel(SLOTS);
-        let serial = Arc::new(AtomicU64::new(0));
-        let latest = serial.clone();
-        let packet = |samples| Packet { serial: 0, seek: pos, samples };
+        let packet = |samples| Packet { serial: 0, samples };
         let clock = Arc::new(Clock {
             position: AtomicU64::new(pos.as_nanos() as u64),
             seek_from: AtomicU64::new(pos.as_nanos() as u64),
+            seek_to: AtomicU64::new(pos.as_nanos() as u64),
             ..Default::default()
         });
         let worker = clock.clone();
@@ -406,20 +518,26 @@ impl Format {
             // A reopened decoder must seek before fetching even the first packet.
             let mut serial = pos.is_zero().then_some(0);
             while let Ok(mut packet) = requests.recv() {
-                packet.samples.clear();
-                if packet.serial == latest.load(Relaxed) {
-                    if serial != Some(packet.serial) {
-                        match decoder.try_seek(packet.seek) {
-                            Ok(()) => serial = Some(packet.serial),
-                            Err(error) if packet.serial == latest.load(Relaxed) => {
-                                let _ = worker.failure.set(format!("无法跳转播放进度：{error}"));
-                                break;
-                            }
-                            Err(_) => {}
+                // Slots are reusable buffers, not seek commands. A new click takes priority
+                // over every queued slot, even when the previous seek is still buffering.
+                packet.serial = worker.serial.load(Acquire);
+                if serial != Some(packet.serial) {
+                    let target = Duration::from_nanos(worker.seek_to.load(Relaxed));
+                    match decoder.source.try_seek(target) {
+                        Ok(()) => serial = Some(packet.serial),
+                        Err(error) if packet.serial == worker.serial.load(Acquire) => {
+                            let _ = worker.failure.set(format!("无法跳转播放进度：{error}"));
+                            break;
                         }
+                        Err(_) => {}
                     }
-                    if serial == Some(packet.serial) {
-                        packet.samples.extend(decoder.by_ref().take(count));
+                }
+                packet.samples.clear();
+                if serial == Some(packet.serial) && packet.serial == worker.serial.load(Acquire) {
+                    packet.samples.extend(decoder.source.by_ref().take(count));
+                    if let Some(error) = decoder.failure.get() {
+                        let _ = worker.failure.set(error.clone());
+                        break;
                     }
                 }
                 if output.send(packet).is_err() {
@@ -432,7 +550,6 @@ impl Format {
             clock,
             free,
             ready,
-            serial,
             packet: packet(if initial.is_empty() { Vec::with_capacity(count) } else { initial }),
             offset: 0,
             frame: (pos.as_secs_f64() * f64::from(self.rate.get())).round() as u64,
@@ -462,7 +579,7 @@ impl Iterator for Pcm {
                 }
             };
             if next.serial != self.packet.serial {
-                let _ = self.free.try_send(Packet { serial: self.packet.serial, seek: self.packet.seek, ..next });
+                let _ = self.free.try_send(next);
                 continue;
             }
             if next.samples.is_empty() {
@@ -498,14 +615,15 @@ impl Source for Pcm {
     fn total_duration(&self) -> Option<Duration> { self.format.duration }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.clock.seek_from.store(self.clock.position.load(Relaxed), Relaxed);
-        self.packet.seek = pos;
-        self.packet.serial = self.serial.fetch_add(1, Relaxed).wrapping_add(1);
+        if !self.clock.buffering.swap(true, Relaxed) {
+            self.clock.seek_from.store(self.clock.position.load(Relaxed), Relaxed);
+        }
+        self.clock.seek_to.store(pos.as_nanos() as u64, Relaxed);
+        self.packet.serial = self.clock.serial.fetch_add(1, Release).wrapping_add(1);
         // Return a slot immediately, even while paused. Old packets are discarded by serial.
         if self.packet.samples.capacity() != 0 {
             let _ = self.free.try_send(Packet {
                 serial: self.packet.serial,
-                seek: pos,
                 samples: std::mem::take(&mut self.packet.samples),
             });
         }

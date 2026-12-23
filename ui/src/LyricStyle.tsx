@@ -1,11 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { availableMonitors } from "@tauri-apps/api/window";
 import { isTauri } from "./api";
 import { heights, widths } from "./lyricBounds";
 import { Check } from "lucide-react";
 import { usePreference } from "./preferences";
 import { Option } from "./LocalSettings";
-import { lyricRows, sungPercent, type LyricLine } from "./lyricTiming";
+import { lyricRows, lyricWords, sungPosition, type LyricLine, type SungWord } from "./lyricTiming";
 
 const highlights = [
   ["暖金", "var(--amber)", "#ffb978"], ["薄荷绿", "var(--jade)", "#62d99f"],
@@ -63,51 +63,96 @@ function useVerseStyle(vertical: boolean) {
   } as CSSProperties;
 }
 
-function Line({ text, size, line, start, ms, end, vertical }: {
-  text: string; size: number; line?: LyricLine; start?: number; ms: number; end: number; vertical: boolean;
-}) {
-  const box = useRef<HTMLDivElement>(null);
-  const inner = useRef<HTMLSpanElement>(null);
-  const [overflow, setOverflow] = useState(0);
-  useLayoutEffect(() => {
-    const measure = () => setOverflow(Math.max(0, vertical
-      ? inner.current!.offsetHeight - box.current!.clientHeight
-      : inner.current!.offsetWidth - box.current!.clientWidth));
-    const observer = new ResizeObserver(measure);
-    observer.observe(box.current!);
-    observer.observe(inner.current!);
-    return () => observer.disconnect();
-  }, [vertical]);
-  const progress = start === undefined ? 0 : sungPercent(ms, start, end);
-  const shift = -overflow * Math.max(0, Math.min(1, (progress - 15) / 70));
-  function word(value: string, percent: number, key: number) {
-    const clipPath = vertical ? `inset(0 0 ${100 - percent}% 0)` : `inset(0 ${100 - percent}% 0 0)`;
-    return <span className="lyric-word" key={key}>{value}<span aria-hidden="true" style={{ clipPath }}>{value}</span></span>;
-  }
-  const [karaoke] = usePreference("lyrics.karaoke", 1);
-  return <div className="verse-line" ref={box} style={{ fontSize: size }}>
-    <span ref={inner} style={{ transform: `translate${vertical ? "Y" : "X"}(${shift}px)` }}>
-      {line && karaoke ? line.words?.map((w, i) => word(w.text, sungPercent(ms, w.ms, w.end ?? end), i)) ?? word(text, progress, 0) : text}
-    </span>
-  </div>;
+export interface LyricClock {
+  ms: number;
+  listeners: Set<(ms: number) => void>;
 }
 
-export function Verse({ lines, active, ms, duration, title, message, vertical }: {
-  lines: LyricLine[]; active: number; ms: number; duration: number; title: string; message?: string; vertical: boolean;
+export function TimedText({ clock, words, text, vertical, highlight = true }: {
+  clock: LyricClock; words: SungWord[]; text: string; vertical?: boolean; highlight?: boolean;
+}) {
+  const inner = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const span = inner.current!;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let previous = -1, length = 0, viewport = 0;
+    let offsets: number[] | undefined;
+    function paint(ms: number) {
+      const position = sungPosition(words, ms);
+      const current = reduced.matches ? Math.ceil(position) : position;
+      if (previous === current) return;
+      if (highlight) {
+        // Touch only the changed range, including when seeking backwards.
+        const first = previous < 0 ? 0 : Math.floor(Math.min(previous, current));
+        const end = previous < 0 ? words.length : Math.ceil(Math.max(previous, current));
+        for (let i = first; i < end; i++) {
+          const word = span.children[i] as HTMLElement;
+          word.style.setProperty("--sung", `${Math.max(0, Math.min(1, current - i)) * 100}%`);
+        }
+      }
+      if (length > viewport) {
+        const index = Math.floor(current);
+        const cursor = offsets && index < words.length
+          ? offsets[index] + (offsets[index + 1] - offsets[index]) * (current - index)
+          : length * current / words.length;
+        const shift = Math.max(0, Math.min(length - viewport, cursor - viewport / 2));
+        span.style.transform = `translate${vertical ? "Y" : "X"}(${-shift}px)`;
+      }
+      previous = current;
+    }
+    let observer: ResizeObserver | undefined;
+    if (vertical !== undefined) {
+      const box = span.parentElement!;
+      const measure = () => {
+        length = vertical ? span.offsetHeight : span.offsetWidth;
+        viewport = vertical ? box.clientHeight : box.clientWidth;
+        span.style.transform = "";
+        if (length > viewport && highlight) {
+          offsets = Array.from(span.children, child => vertical ? (child as HTMLElement).offsetTop : (child as HTMLElement).offsetLeft);
+          offsets.push(length);
+        }
+        previous = -1;
+        paint(clock.ms);
+      };
+      observer = new ResizeObserver(measure);
+      observer.observe(box);
+      observer.observe(span);
+    }
+    paint(clock.ms);
+    clock.listeners.add(paint);
+    return () => {
+      clock.listeners.delete(paint);
+      observer?.disconnect();
+    };
+  }, [clock, words, vertical, highlight]);
+  return <span className="lyric-run" ref={inner}>
+    {highlight ? words.map((word, i) => <span className="lyric-word" key={i}>{word.text}<span aria-hidden="true">{word.text}</span></span>) : text}
+  </span>;
+}
+
+export const Verse = memo(function Verse({ lines, active, clock, duration, title, message, vertical }: {
+  lines: LyricLine[]; active: number; clock: LyricClock; duration: number; title: string; message?: string; vertical: boolean;
 }) {
   const [size] = usePreference(vertical ? "lyrics.vSize" : "lyrics.size", vertical ? 26 : 34, 20, 46);
   const [mode] = usePreference(vertical ? "lyrics.vPreview" : "lyrics.preview", vertical ? 3 : 1, 0, layouts.length - 1);
   const [translate] = usePreference("lyrics.translation", 1);
   const style = useVerseStyle(vertical);
   const { line, secondary, reverse } = lyricRows(lines, active, mode, !!translate);
-  const end = lines[active + 1]?.ms ?? (duration > 0 ? duration * 1000 : (line?.ms ?? 0) + 5000);
+  const [karaoke] = usePreference("lyrics.karaoke", 1);
+  const next = lines[active + 1];
+  const words = useMemo(() => line && lyricWords(line, next?.ms, duration), [line, next, duration]);
   const double = mode === 3 && !message;
   return <div data-tauri-drag-region className={`desktop-verse${vertical ? " vertical" : ""}${reverse ? " reverse" : ""}`} style={style}>
-    <Line key={line?.ms} vertical={vertical} text={line?.text ?? title} size={size} line={line} start={line?.ms} ms={ms} end={end} />
-    {(message || secondary || double) && <Line vertical={vertical} text={message || secondary || ""} size={double ? size : Math.round(size * 0.69)}
-      start={secondary === lines[active + 1]?.text ? undefined : line?.ms} ms={ms} end={end} />}
+    <div className="verse-line" style={{ fontSize: size }}>
+      {words ? <TimedText clock={clock} words={words} text={line.text} vertical={vertical} highlight={!!karaoke} /> : <span>{title}</span>}
+    </div>
+    {(message || secondary || double) && <div className="verse-line" style={{ fontSize: double ? size : Math.round(size * 0.69) }}>
+      {words && secondary && secondary !== next?.text && !message
+        ? <TimedText clock={clock} words={words} text={secondary} vertical={vertical} highlight={false} />
+        : <span>{message || secondary}</span>}
+    </div>}
   </div>;
-}
+});
 
 function Choice({ name, label, choices, initial = 0 }: { name: string; label: string; choices: string[]; initial?: number }) {
   const [value, set] = usePreference(`lyrics.${name}`, initial, 0, choices.length - 1);
@@ -131,6 +176,8 @@ const sample = [{ ms: 0, text: "沿着海岸线，听风穿过夏天", translati
 
 const columnSample = [{ ms: 0, text: "沿着海岸线", translation: "Along the coast", romanization: "Yán zhe hǎi àn xiàn" }, { ms: 5000, text: "晚风吹过夏天" }];
 
+const previewClock: LyricClock = { ms: 2200, listeners: new Set() };
+
 export function LyricStyleSettings({ vertical }: { vertical: boolean }) {
   const [base, setBase] = useBaseColor(vertical);
   const [edge, setEdge] = usePreference("lyrics.edgeColor", 0x141317, 0, 0xffffff);
@@ -149,7 +196,7 @@ export function LyricStyleSettings({ vertical }: { vertical: boolean }) {
   return <>
     <div className={`verse-editor${vertical ? " portrait" : ""}`}>
       <div className="verse-preview" aria-label="歌词样式预览">
-        <Verse vertical={vertical} lines={vertical ? columnSample : sample} active={0} ms={2200} duration={10} title="Music1" />
+        <Verse vertical={vertical} lines={vertical ? columnSample : sample} active={0} clock={previewClock} duration={10} title="Music1" />
       </div>
       <div>
         <div className="lyric-choices">
@@ -179,7 +226,7 @@ export function LyricStyleSettings({ vertical }: { vertical: boolean }) {
     <div className="lyric-grid">
       <Option name="lyrics.bold" label="粗体" /><Option name="lyrics.italic" label="斜体" initial={0} />
       <Option name="lyrics.shadow" label="文字阴影" /><Option name="lyrics.translation" label="显示译文" />
-      <Option name="lyrics.karaoke" label="卡拉 OK 高亮" description="有逐字时间时按字高亮，否则按整句时长推进。" />
+      <Option name="lyrics.karaoke" label="卡拉 OK 高亮" description="优先跟随逐字或逐词时间。只有逐行时间时，按标点和节奏估算每个字的时长。" />
       <Option name="lyrics.onTop" label="始终置顶" />
       <Option name="lyrics.overTaskbar" label="允许覆盖任务栏" description="定位和调整大小时可使用整个屏幕。" initial={0} />
       <Option name="lyrics.quickUnlock" label="悬停显示解锁按钮" description="锁定后，只有解锁按钮会拦截点击。" />

@@ -19,7 +19,7 @@ import type {
 } from "./types";
 
 export const emptyPlayer: PlayerStatus = {
-  current_track: null, active_source: null, playing: false, loading: false,
+  current_track: null, active_source: null, playing: false, loading: false, direct: false,
   position_sec: 0, duration_sec: 0, volume: 0.85, cached_offline: false,
   queue: [], queue_index: 0, quality: null, format: null, sample_rate_hz: null,
   bitrate_kbps: null, bit_depth: null, play_mode: "list", sleep_remaining_sec: null,
@@ -109,7 +109,6 @@ export const api = {
   downloadTrack: (track: Track, alternatives: Track[]) => call<void>("download_track", { track, alternatives }),
   deleteDownload: (key: string) => call<void>("delete_download", { key }),
   setEffect: (preset: string) => call<void>("set_effect", { preset }),
-  setSpeed: (speed: number) => call<void>("set_speed", { speed }),
   setSleepTimer: (seconds: number | null) => call<PlayerStatus>("set_sleep_timer", { seconds }),
 
   listOfflineCache: () => call<CachedEntry[]>("list_offline_cache", {}, []),

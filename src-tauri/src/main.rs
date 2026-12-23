@@ -7,6 +7,8 @@ mod lyric_unlock;
 mod network;
 mod output;
 mod profile;
+#[cfg(windows)]
+mod single_instance;
 mod system;
 mod volume;
 mod web_player;
@@ -183,7 +185,8 @@ async fn player_control(
     control(&state.agg, &action, value).await?;
     let status = state.agg.audio.status();
     if action == "volume" {
-        volume.send_replace((status.volume * 100.0).round() as u8);
+        let level = if status.direct && status.volume > 0.0 { 1.0 } else { status.volume };
+        volume.send_replace((level * 100.0).round() as u8);
     }
     Ok(status)
 }
@@ -216,7 +219,7 @@ async fn get_lyrics(state: State<'_, AppState>, track: Track) -> CmdResult<(Lyri
 #[tauri::command]
 fn bind_lyrics(state: State<'_, AppState>, key: String, lrc: String) -> CmdResult<()> {
     if key.is_empty() || lrc.len() > 1024 * 1024 {
-        return Err("请选择歌曲和不超过 1 MB 的 LRC 歌词".into());
+        return Err("请选择歌曲和不超过 1 MB 的同步歌词".into());
     }
     state.agg.storage.save_setting(&format!("lrc:{key}"), &lrc).map_err(|e| e.to_string())
 }
@@ -330,24 +333,6 @@ fn set_effect(state: State<'_, AppState>, preset: String) -> CmdResult<()> {
                 .agg
                 .audio
                 .set_effect(&state.profile.prefs.lock().unwrap().preset);
-        })
-}
-
-#[tauri::command]
-fn set_speed(state: State<'_, AppState>, speed: f32) -> CmdResult<()> {
-    state
-        .agg
-        .audio
-        .set_speed(speed)
-        .map_err(|e| e.to_string())?;
-    state
-        .profile
-        .update(|prefs| prefs.speed = speed)
-        .inspect_err(|_| {
-            let _ = state
-                .agg
-                .audio
-                .set_speed(state.profile.prefs.lock().unwrap().speed);
         })
 }
 
@@ -709,10 +694,17 @@ async fn watch_player(app: tauri::AppHandle) {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        let _ = show_main(app.clone(), false);
+    }));
+    builder
         .manage(hotkeys::Hotkeys::default())
         .manage(alist_scan::Scan::default())
         .setup(|app| {
+            #[cfg(windows)]
+            single_instance::lock_machine(app);
             let dir = profile::profile_dir(app)?;
             let legacy = app.path().app_data_dir()?;
             let storage = Arc::new(Storage::open_profile(&dir, &legacy)?);
@@ -738,7 +730,6 @@ fn main() {
             {
                 let prefs = profile.prefs.lock().unwrap();
                 agg.audio.set_effect(&prefs.preset)?;
-                agg.audio.set_speed(prefs.speed)?;
                 prefs.apply_audio(&agg.audio);
                 agg.restore_session(prefs.remember_queue())?;
             }
@@ -904,7 +895,6 @@ fn main() {
             download_track,
             delete_download,
             set_effect,
-            set_speed,
             set_sleep_timer,
             add_to_playlist,
             remove_from_playlist,

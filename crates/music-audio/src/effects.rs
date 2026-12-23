@@ -1,6 +1,7 @@
 use super::{progressive::Clock, AudioError, Result};
+use karbon_audio::dsp::{Biquad, BiquadState, EqFilter};
 use rodio::{mixer::Mixer, source::SeekError, ChannelCount, Player, SampleRate, Source};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +17,6 @@ const ELECTRONIC: u8 = 8;
 
 pub(super) struct Controls {
     preset: AtomicU8,
-    speed: AtomicU32,
     fade: AtomicBool,
 }
 
@@ -24,7 +24,6 @@ impl Default for Controls {
     fn default() -> Self {
         Self {
             preset: AtomicU8::new(ORIGINAL),
-            speed: AtomicU32::new(1.0_f32.to_bits()),
             fade: AtomicBool::new(false),
         }
     }
@@ -48,20 +47,8 @@ impl Controls {
         Ok(())
     }
 
-    pub(super) fn set_speed(&self, speed: f32) -> Result<()> {
-        if !(0.5..=2.0).contains(&speed) {
-            return Err(AudioError::Rejected("播放速度应在 0.5 到 2.0 之间".into()));
-        }
-        self.speed.store(speed.to_bits(), Relaxed);
-        Ok(())
-    }
-
     pub(super) fn set_fade(&self, enabled: bool) {
         self.fade.store(enabled, Relaxed);
-    }
-
-    fn speed(&self) -> f32 {
-        f32::from_bits(self.speed.load(Relaxed))
     }
 
     pub(super) fn player(
@@ -71,17 +58,9 @@ impl Controls {
         duration_sec: f64,
         clock: Option<Arc<Clock>>,
     ) -> Player {
-        let (player, output) = Player::new();
+        let player = Player::connect_new(mixer);
         player.pause();
-        player.append(Equalizer::new(input, self.clone(), duration_sec, clock));
-        // Resample after Player so its clock and seeks stay in the original track's timebase.
-        mixer.add(
-            output
-                .speed(self.speed())
-                .periodic_access(Duration::from_millis(5), move |s| {
-                    s.set_factor(self.speed());
-                }),
-        );
+        player.append(Equalizer::new(input, self, duration_sec, clock));
         player
     }
 }
@@ -96,9 +75,10 @@ pub(super) struct Equalizer<S> {
     last_frame: u64,
     fade_frames: u64,
     fade_gain: f32,
-    history: Vec<[f32; 2]>,
-    low: f32,
-    high: f32,
+    current: FilterBank,
+    previous: FilterBank,
+    transition: u32,
+    transition_frames: u32,
     max_span: usize,
 }
 
@@ -121,14 +101,13 @@ impl<S: Source> Equalizer<S> {
         } else {
             u64::MAX
         };
-        let coefficient = |hz: f32| {
-            let g = (std::f32::consts::PI * (hz / rate as f32).min(0.4)).tan();
-            g / (1.0 + g)
-        };
+        let preset = controls.preset.load(Relaxed);
+        let mut current = FilterBank::new(channels);
+        current.configure(preset, rate);
         Self {
             input,
             controls,
-            preset: ORIGINAL,
+            preset,
             channel: 0,
             frame: clock.as_ref().map_or(0, |c| {
                 (c.position().as_secs_f64() * f64::from(rate)).round() as u64
@@ -137,45 +116,68 @@ impl<S: Source> Equalizer<S> {
             last_frame,
             fade_frames: u64::from(rate).min(last_frame / 2),
             fade_gain: 1.0,
-            history: vec![[0.0; 2]; channels],
-            low: coefficient(220.0),
-            high: coefficient(3500.0),
+            current,
+            previous: FilterBank::new(channels),
+            transition: 0,
+            transition_frames: (rate / 100).max(1),
             // The mixer rechecks the output rate only between spans, even when paused.
             max_span: (rate as usize / 50).max(1) * channels,
         }
     }
 }
 
-// Bilinear one-pole low pass. Subtracting two such outputs isolates the vocal band.
-fn low_pass(input: f32, state: &mut f32, coefficient: f32) -> f32 {
-    let delta = (input - *state) * coefficient;
-    let output = *state + delta;
-    *state = output + delta;
-    output
+struct FilterBank {
+    filters: [Biquad; 3],
+    states: Vec<[BiquadState; 3]>,
+    active: bool,
 }
 
-impl<S> Equalizer<S> {
-    fn equalize(&mut self, sample: f32) -> f32 {
-        let [low, high] = &mut self.history[self.channel];
-        let boost = |band: f32| (sample * 0.8 + band * 0.65).clamp(-1.0, 1.0);
-        let [bass, mid, treble] = match self.preset {
-            BASS => return boost(low_pass(sample, low, self.low)),
-            VOCAL => {
-                let band = low_pass(sample, high, self.high) - low_pass(sample, low, self.low);
-                return boost(band);
-            }
-            TREBLE => return boost(sample - low_pass(sample, high, self.high)),
-            POP => [0.64, 1.00, 0.84],
-            ROCK => [0.84, 0.61, 1.00],
-            CLASSICAL => [0.58, 0.82, 1.00],
-            JAZZ => [1.00, 0.83, 0.57],
-            ELECTRONIC => [1.00, 0.48, 0.76],
-            _ => return sample,
+impl FilterBank {
+    fn new(channels: usize) -> Self {
+        Self {
+            filters: [Biquad::IDENTITY; 3],
+            states: vec![Default::default(); channels],
+            active: false,
+        }
+    }
+
+    fn configure(&mut self, preset: u8, rate: u32) {
+        self.active = preset != ORIGINAL;
+        self.states.fill(Default::default());
+        if !self.active {
+            return;
+        }
+        // Low shelf, broad presence peak and high shelf, in dB.
+        let [low, mid, high] = match preset {
+            BASS => [7.0, 0.0, 0.0],
+            VOCAL => [-2.5, 5.0, -1.0],
+            TREBLE => [0.0, 0.0, 6.0],
+            POP => [2.5, 3.0, 1.0],
+            ROCK => [5.0, -2.0, 4.0],
+            CLASSICAL => [1.0, -1.0, 3.0],
+            JAZZ => [3.5, 1.5, -2.0],
+            ELECTRONIC => [6.0, -3.0, 2.0],
+            _ => unreachable!(),
         };
-        let lows = low_pass(sample, low, self.low);
-        let lows_and_mids = low_pass(sample, high, self.high);
-        let mixed = bass * lows + mid * (lows_and_mids - lows) + treble * (sample - lows_and_mids);
-        // Soften transient overshoot above 90% without hard-clipping peaks.
+        let design = |kind, hz, gain| Biquad::design(kind, hz, gain, 0.707, rate).unwrap();
+        self.filters = [
+            design(EqFilter::LowShelf, 180.0, low),
+            design(EqFilter::Peak, 1600.0, mid),
+            design(EqFilter::HighShelf, 4800.0, high),
+        ];
+    }
+
+    fn process(&mut self, channel: usize, sample: f32) -> f32 {
+        if !self.active {
+            return sample;
+        }
+        let mut value = f64::from(sample);
+        for (state, filter) in self.states[channel].iter_mut().zip(&self.filters) {
+            value = state.process(filter, value);
+            state.flush_denormals();
+        }
+        // Smoothly limit boosted peaks; the original preset bypasses all processing.
+        let mixed = value as f32;
         if mixed.abs() > 0.9 {
             (1.0 - 0.01 / (mixed.abs() - 0.8)).copysign(mixed)
         } else {
@@ -188,6 +190,12 @@ impl<S: Source> Iterator for Equalizer<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
+        if self.channel == 0 {
+            if let Some(time) = self.clock.as_ref().and_then(|clock| clock.pending_seek()) {
+                let result = self.try_seek(time);
+                self.clock.as_ref().unwrap().finish_seek(time, result);
+            }
+        }
         let sample = self.input.next()?;
         if self.clock.as_ref().is_some_and(|clock| clock.buffering.load(Relaxed)) {
             return Some(0.0);
@@ -195,8 +203,10 @@ impl<S: Source> Iterator for Equalizer<S> {
         if self.channel == 0 {
             let preset = self.controls.preset.load(Relaxed);
             if self.preset != preset {
-                self.history.fill([0.0; 2]);
                 self.preset = preset;
+                std::mem::swap(&mut self.previous, &mut self.current);
+                self.current.configure(preset, self.input.sample_rate().get());
+                self.transition = self.transition_frames;
             }
             // Duration can be an estimate; don't permanently mute an underestimated track.
             let distance = self.frame.min(self.last_frame.abs_diff(self.frame));
@@ -207,12 +217,17 @@ impl<S: Source> Iterator for Equalizer<S> {
             };
             self.frame = self.frame.saturating_add(1);
         }
-        let output = self.equalize(sample) * self.fade_gain;
-        self.channel += 1;
-        if self.channel == self.history.len() {
-            self.channel = 0;
+        let mut output = self.current.process(self.channel, sample);
+        if self.transition > 0 {
+            let old = self.previous.process(self.channel, sample);
+            output += (old - output) * (self.transition as f32 / self.transition_frames as f32);
         }
-        Some(output)
+        self.channel += 1;
+        if self.channel == self.current.states.len() {
+            self.channel = 0;
+            self.transition = self.transition.saturating_sub(1);
+        }
+        Some(output * self.fade_gain)
     }
 }
 
@@ -240,7 +255,8 @@ impl<S: Source> Source for Equalizer<S> {
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.input.try_seek(pos)?;
         self.frame = (pos.as_secs_f64() * f64::from(self.sample_rate().get())).round() as u64;
-        self.history.fill([0.0; 2]);
+        self.current.states.fill(Default::default());
+        self.transition = 0;
         self.channel = 0;
         Ok(())
     }

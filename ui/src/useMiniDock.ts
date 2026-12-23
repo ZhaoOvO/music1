@@ -11,6 +11,9 @@ export function useMiniDock(onError: (error: string) => void) {
   const [tab, setTab] = useState<Edge | null>(null);
   const bounds = useRef<ReturnType<typeof miniBounds>>();
   const folded = useRef(false);
+  const [queue, setQueue] = useState(false);
+  const compact = useRef<ReturnType<typeof miniBounds>>();
+  const resizing = useRef(false);
   const timer = useRef<number>();
   const win = getCurrentWindow();
 
@@ -19,14 +22,27 @@ export function useMiniDock(onError: (error: string) => void) {
     if (profile.prefs.options.miniX !== x) saveX(x);
     if (profile.prefs.options.miniY !== y) saveY(y);
   }
-  async function position(force: boolean) {
+  async function position(force: boolean, list = queue && !force) {
     const [monitor, point] = await Promise.all([currentMonitor(), win.outerPosition()]);
     if (!monitor) throw new Error("无法定位当前屏幕");
-    return miniBounds(monitor.workArea, monitor.scaleFactor, point, force);
+    return miniBounds(monitor.workArea, monitor.scaleFactor, point, force, list);
+  }
+  async function toggleQueue() {
+    if (resizing.current || folded.current) return;
+    cancel();
+    resizing.current = true;
+    try {
+      if (!queue) compact.current = await position(false, false);
+      const next = queue && compact.current ? compact.current : await position(false, !queue);
+      await placeMini(next);
+      bounds.current = next;
+      setQueue(!queue);
+    } catch (e) { onError(String(e)); }
+    finally { resizing.current = false; }
   }
   async function collapse(force = false) {
     cancel();
-    if (folded.current) return;
+    if (folded.current || resizing.current || (queue && !force)) return;
     try {
       const b = force ? await position(true) : bounds.current;
       if (!b?.edge) return;
@@ -38,13 +54,14 @@ export function useMiniDock(onError: (error: string) => void) {
       bounds.current = b;
       folded.current = true;
       await placeMini(b.tab);
+      setQueue(false);
       setTab(b.edge);
       if (force) remember(b);
     } catch (e) { folded.current = false; onError(String(e)); }
   }
   function schedule() {
     cancel();
-    if (auto && !folded.current && bounds.current?.edge) timer.current = window.setTimeout(collapse, 1000);
+    if (auto && !queue && !folded.current && bounds.current?.edge) timer.current = window.setTimeout(collapse, 1000);
   }
   async function expand() {
     if (!folded.current || !bounds.current) return;
@@ -74,7 +91,8 @@ export function useMiniDock(onError: (error: string) => void) {
     };
     const subscription = win.onMoved(({ payload }) => {
       const b = bounds.current;
-      if (folded.current || (b?.x === payload.x && b.y === payload.y)) return;
+      if (folded.current || resizing.current || (b?.x === payload.x && b.y === payload.y)) return;
+      compact.current = undefined;
       cancel();
       bounds.current = undefined;
       window.clearTimeout(settle);
@@ -89,6 +107,6 @@ export function useMiniDock(onError: (error: string) => void) {
       window.clearTimeout(settle);
       cancel();
     };
-  }, [auto]);
-  return { tab, expand, collapse: () => collapse(true), schedule, cancel };
+  }, [auto, queue]);
+  return { tab, queue, toggleQueue, expand, collapse: () => collapse(true), schedule, cancel };
 }

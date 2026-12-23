@@ -12,7 +12,6 @@ use tauri::{Emitter, Manager, State};
 #[serde(default)]
 pub struct Preferences {
     pub preset: String,
-    pub speed: f32,
     options: BTreeMap<String, i32>,
 }
 
@@ -20,7 +19,6 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             preset: "original".into(),
-            speed: 1.0,
             options: BTreeMap::new(),
         }
     }
@@ -51,7 +49,7 @@ impl Preferences {
     }
 
     pub fn apply_audio(&self, audio: &music_audio::AudioEngine) {
-        audio.set_normalization(self.options.get("normalize") != Some(&0));
+        audio.set_normalization(self.options.get("normalize") == Some(&1));
         audio.set_fade(self.options.get("fade") == Some(&1));
         audio.set_memory_playback(self.options.get("memoryPlayback") == Some(&1));
     }

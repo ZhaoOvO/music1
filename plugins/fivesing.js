@@ -18,7 +18,7 @@ function songApi(method, type, id) {
 }
 
 function text(html) {
-  return String(html || "").replace(/<[^>]*>/g, "").replace(/&nbsp;/g, " ")
+  return String(html || "").replace(/<(?!\d+[:,])[^>]*>/g, "").replace(/&nbsp;/g, " ")
     .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
     .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim();
 }

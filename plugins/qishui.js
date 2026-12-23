@@ -39,7 +39,7 @@ function audioOf(track) {
 
 globalThis.plugin = {
   meta: {
-    id: "qishui", name: "汽水音乐", version: "1.2.0",
+    id: "qishui", name: "汽水音乐", version: "1.3.0",
     supports_qr_login: false, supports_toplists: false,
   },
 
@@ -109,7 +109,16 @@ globalThis.plugin = {
       const ms = Math.round(Number(s.startMs || 0));
       const minutes = String(Math.floor(ms / 60000)).padStart(2, "0");
       const seconds = (ms % 60000 / 1000).toFixed(3).padStart(6, "0");
-      return `[${minutes}:${seconds}]${s.text || ""}`;
+      const stamp = `[${minutes}:${seconds}]`;
+      const words = s.words;
+      if (Array.isArray(words) && words.length > 1 && words.every((w, i) =>
+        typeof w?.text === "string" && Number.isSafeInteger(w.startMs) && Number.isSafeInteger(w.endMs) &&
+        w.startMs >= (i ? words[i - 1].startMs : ms) && w.endMs > w.startMs &&
+        (s.endMs == null || w.endMs <= s.endMs)
+      ) && words.map(w => w.text).join("") === s.text) {
+        return stamp + words.map(w => `<${w.startMs - ms},${w.endMs - w.startMs},0>${w.text}`).join("");
+      }
+      return stamp + (s.text || "");
     });
     return { lrc: lines.join("\n"), trans_lrc: null, roma_lrc: null };
   },

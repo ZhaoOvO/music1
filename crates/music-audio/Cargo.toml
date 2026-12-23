@@ -8,6 +8,7 @@ music-model = { path = "../music-model" }
 music-storage = { path = "../music-storage" }
 serde = { version = "1", features = ["derive"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
+karbon-audio.workspace = true
 lofty = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "gzip"] }
 futures-util = "0.3"
@@ -18,6 +19,13 @@ sha2 = "0.10"
 hex = "0.4"
 tokio = { version = "1", features = ["fs", "io-util", "rt-multi-thread", "sync"] }
 thiserror = "2"
+oxideav-ape = "0.0.6"
+oxideav-core = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }
+karbon-audio = { workspace = true, features = ["output"] }
+windows = { version = "0.62", features = [
+    "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Com",
+    "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading",
+    "Win32_Security",
+] }

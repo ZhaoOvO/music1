@@ -5,7 +5,7 @@ import type { LibraryHistory, Track } from "./types";
 
 export const profile = {
   dir: "~/.music1",
-  prefs: { preset: "original", speed: 1, options: {} as Record<string, number> },
+  prefs: { preset: "original", options: {} as Record<string, number> },
   history: { searches: [], recent: [], following: [], blocked: [] } as LibraryHistory,
 };
 

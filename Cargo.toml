@@ -11,6 +11,9 @@ members = [
     "src-tauri",
 ]
 
+[workspace.dependencies]
+karbon-audio = { version = "0.3.6", default-features = false, features = ["transcode", "wma", "dts", "aac-ps34"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

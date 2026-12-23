@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw } from "lucide-react";
-
-interface Format {
-  rate: number;
-  channels: number;
-  sample: string;
-}
+import type { OutputFormat as Format, OutputStatus, PlayerStatus } from "./types";
 
 interface Choice {
   format: Format;
@@ -24,15 +19,13 @@ interface OutputDevice {
 
 type Preference =
   | { id: string; mode: "auto" | "compatible" }
+  | { id: string; mode: "exclusive"; bitPerfect?: boolean; dsdDriver?: string | null }
   | { id: string; mode: "custom"; format: Format; bufferMs: number | null };
 
-interface Outputs {
+interface Outputs extends OutputStatus {
   preference: Preference;
-  active: string | null;
-  format: Format | null;
-  bufferFrames: number | null;
-  usingFallback: boolean;
   devices: OutputDevice[];
+  asioDrivers: string[];
 }
 
 function sampleLabel(sample: string) {
@@ -43,16 +36,31 @@ function formatLabel(format: Format) {
   return `${sampleLabel(format.sample)} · ${format.rate} Hz · ${format.channels} 声道`;
 }
 
+export function outputLabel(route: OutputStatus, source: string | null, device?: string) {
+  const { format, dsdDriver } = route;
+  if (!format) return "";
+  if (format.sample === "dsd1") {
+    return `ASIO 原生 DSD · ${dsdDriver} · ${format.rate / 1_000_000} MHz · ${format.channels} 声道`;
+  }
+  const mode = route.bitPerfect ? "WASAPI 独占 · PCM Bit-perfect" : route.exclusive ? "WASAPI 独占" : "共享输出";
+  const converted = /^(dsf|dff|dsd)$/i.test(source ?? "") ? "DSD 转 PCM · " : "";
+  return `${converted}${mode} · ${device ? `${device} · ` : ""}${formatLabel(format)}`;
+}
+
 const defaultOutput: Preference = { id: "", mode: "auto" };
 
-export function OutputSettings({ flash }: { flash: (text: string, error?: boolean) => void }) {
+export function OutputSettings({ flash, player, pending }: {
+  flash: (text: string, error?: boolean) => void;
+  player: PlayerStatus;
+  pending: boolean;
+}) {
   const [outputs, setOutputs] = useState<Outputs>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const pending = useRef(false);
+  const updating = useRef(false);
   const update = useCallback(async (preference?: Preference) => {
-    if (pending.current) return;
-    pending.current = true;
+    if (updating.current) return;
+    updating.current = true;
     setBusy(true);
     try {
       setOutputs(await (preference === undefined
@@ -62,7 +70,7 @@ export function OutputSettings({ flash }: { flash: (text: string, error?: boolea
     } catch (err) {
       if (preference === undefined) setError(String(err));
       else throw err;
-    } finally { pending.current = false; setBusy(false); }
+    } finally { updating.current = false; setBusy(false); }
   }, []);
 
   useEffect(() => {
@@ -81,6 +89,15 @@ export function OutputSettings({ flash }: { flash: (text: string, error?: boolea
   }, [update]);
 
   async function select(preference: Preference) {
+    if (preference.mode === "exclusive") {
+      const target = preference.dsdDriver && preference.dsdDriver !== driver
+        ? `ASIO 原生 DSD（${preference.dsdDriver}）`
+        : preference.bitPerfect && (!rawPcm || pref.id !== preference.id) ? "PCM Bit-perfect" : null;
+      if (target) {
+        if (playing) return flash("请先暂停播放，再开启或切换直通输出。");
+        if (!window.confirm(`启用 ${target}？\n\n直通时，除静音外，任何播放器音量都会以全电平输出，可能损伤听力。音效、音量平衡和渐入渐出将停用。\n\n请先调低解码器或功放的硬件音量。确认已调低并继续？`)) return;
+      }
+    }
     try { await update(preference); }
     catch (err) {
       flash(String(err), true);
@@ -91,7 +108,8 @@ export function OutputSettings({ flash }: { flash: (text: string, error?: boolea
   const pref = outputs?.preference ?? defaultOutput;
   const system = outputs?.devices.find(d => d.isDefault);
   const device = pref.id ? outputs?.devices.find(d => d.id === pref.id) : system;
-  const active = outputs?.devices.find(d => d.id === outputs.active);
+  const route = player.output ?? outputs;
+  const active = outputs?.devices.find(d => d.id === route?.active);
   const choices = device?.choices ?? [];
   const mix = choices[0]?.format;
   const custom = pref.mode === "custom" ? pref : null;
@@ -101,6 +119,11 @@ export function OutputSettings({ flash }: { flash: (text: string, error?: boolea
     && (custom.bufferMs === null || buffers.includes(custom.bufferMs)));
   const choice = saved ?? choices[0];
   const compatible = pref.mode === "compatible";
+  const exclusive = pref.mode === "exclusive";
+  const rawPcm = exclusive && !!pref.bitPerfect;
+  const driver = exclusive ? pref.dsdDriver : null;
+  const drivers = outputs?.asioDrivers ?? [];
+  const playing = player.playing || player.loading || pending;
   const disabled = busy || compatible;
   const samples = [...new Set(choices.map(c => c.format.sample))];
   const rates = [...new Set(choices.map(c => c.format.rate))].sort((a, b) => a - b);
@@ -123,8 +146,8 @@ export function OutputSettings({ flash }: { flash: (text: string, error?: boolea
     <div className="form-row" aria-busy={busy}>
       <label htmlFor="audio-output">输出设备</label>
       <div className="button-row">
-        <select id="audio-output" style={{ flex: 1, minWidth: 0 }} disabled={!outputs || busy}
-          value={pref.id} onChange={e => void select({ id: e.target.value, mode: compatible ? "compatible" : "auto" })}>
+        <select id="audio-output" style={{ flex: 1, minWidth: 0 }} disabled={!outputs || busy || (rawPcm && playing)}
+          value={pref.id} onChange={e => void select(pref.mode === "custom" ? { id: e.target.value, mode: "auto" } : { ...pref, id: e.target.value })}>
           <option value="">跟随系统默认{system && `（${system.name}）`}</option>
           {pref.id && !device && <option value={pref.id} disabled>上次选择的设备（未连接）</option>}
           {outputs?.devices.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
@@ -133,7 +156,35 @@ export function OutputSettings({ flash }: { flash: (text: string, error?: boolea
       </div>
     </div>
     {error && <p className="glass-desc" role="alert">{error}</p>}
-    {device && choice && <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))" }}>
+    {(exclusive || device?.host.toLowerCase() === "wasapi") && <label className="setting-line">
+      <span>WASAPI 独占模式<span className="view-sub">采样率自动跟随歌曲，暂停时释放设备。独占时其他应用可能无声，请先调低硬件音量。</span></span>
+      <input type="checkbox" checked={exclusive} disabled={busy} aria-label="WASAPI 独占模式"
+        onChange={e => void select({ id: pref.id, mode: e.target.checked ? "exclusive" : "auto" })} />
+    </label>}
+    {exclusive && <>
+      <label className="setting-line">
+        <span>PCM Bit-perfect<span className="view-sub">仅直通整数 PCM（如 FLAC、WAV、ALAC、APE）。MP3、AAC 等仍按普通独占模式播放。</span></span>
+        <input type="checkbox" checked={rawPcm} disabled={busy || (playing && !rawPcm)} aria-label="PCM Bit-perfect"
+          aria-describedby="direct-warning" onChange={e => void select({ ...pref, bitPerfect: e.target.checked })} />
+      </label>
+      <div className="form-row" style={{ marginTop: 12 }}>
+        <label htmlFor="audio-dsd">原生 DSD（ASIO）</label>
+        <select id="audio-dsd" value={driver ?? ""} disabled={busy || (!driver && (playing || !drivers.length))}
+          aria-describedby="dsd-help direct-warning" onChange={e => void select({ ...pref, dsdDriver: e.target.value || null })}>
+          <option value="">关闭原生输出（DSD 转 PCM）</option>
+          {driver && !drivers.includes(driver) && <option disabled value={driver}>{driver}（未找到）</option>}
+          {drivers.map(name => <option key={name} value={name} disabled={playing && name !== driver}>{name}</option>)}
+        </select>
+        <span className="view-sub" id="dsd-help">{!drivers.length
+          ? "未检测到 ASIO 驱动。请安装解码器厂商提供的驱动后刷新设备。"
+          : "选择支持原生 DSD 的解码器驱动。DSD 将通过该驱动输出，不使用 DoP。"}</span>
+      </div>
+      <p className="glass-desc" id="direct-warning">
+        {playing && "请先暂停播放，再开启或切换直通输出。"}
+        直通时以全电平输出，播放器只能静音，请用硬件调节音量。设备不支持直通时将停止播放，不自动转换。
+      </p>
+    </>}
+    {!exclusive && device && choice && <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))" }}>
       <div className="form-row">
         <label htmlFor="audio-sample">输出格式</label>
         <select id="audio-sample" disabled={disabled || samples.length < 2} value={choice.format.sample}
@@ -165,36 +216,42 @@ export function OutputSettings({ flash }: { flash: (text: string, error?: boolea
       </div>
     </div>}
     <div className="setting-line" role="status">
-      <span>{outputs?.format ? `${active?.name ?? "当前输出"} · ${formatLabel(outputs.format)}`
+      <span style={{ overflowWrap: "anywhere" }}>{route?.format ? outputLabel(route, player.format, active?.name)
         : pref.id && !device ? "所选设备未连接。"
+        : exclusive && device ? "设备未占用，播放时自动选择输出格式。"
         : choice ? `播放格式：${formatLabel(choice.format)}`
         : outputs ? "没有可用的输出设备，请连接后刷新。" : busy ? "正在获取输出设备…" : "请刷新设备列表。"}
-        {outputs && <span className="view-sub">{pref.id && !device
+        {outputs && <span className="view-sub">{route?.bitPerfect || player.direct
+          ? !player.volume ? "直通 · 已静音" : player.playing ? "直通 · 全电平输出" : "恢复播放时将以全电平直通输出。"
+          : !route?.format && (rawPcm || driver) ? "播放时显示实际输出格式。"
+          : pref.id && !device
           ? system ? "暂用系统默认设备，下次播放时重试。" : "请连接设备后刷新列表。"
           : custom && !saved && device ? "当前设备不支持上次的设置，暂用默认格式。"
-          : outputs.usingFallback ? "当前正在使用备用输出，下次播放时重试。"
+          : exclusive && route?.format && !route.exclusive ? "设备正忙或不支持当前格式，已切到共享模式。下一首会重试独占。"
+          : route?.usingFallback ? "当前正在使用备用输出，下次播放时重试。"
+          : exclusive ? "非直通播放时，设备不支持歌曲的采样率会自动改用共享模式。"
           : device && "更改立即生效。切换设备会重置格式和缓冲，设备断开时自动切换到系统默认设备。"}</span>}
       </span>
-      {outputs?.usingFallback && device && <button type="button" className="link-btn" disabled={busy}
+      {route?.usingFallback && device && <button type="button" className="link-btn" disabled={busy}
         onClick={() => void select(pref)}>重新连接</button>}
     </div>
     {device && mix && <details className="glass-desc">
       <summary style={{ cursor: "pointer", paddingBlock: 8 }}>设备属性</summary>
       <dl style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "7px 20px", marginBlock: 8, overflowWrap: "anywhere" }}>
-        <dt>音频接口</dt><dd>{device.host.toUpperCase()}{device.host.toLowerCase() === "wasapi" && "（共享模式）"}</dd>
+        <dt>音频接口</dt><dd>{device.host.toUpperCase()}</dd>
         {device.driver && <><dt>驱动程序</dt><dd>{device.driver}</dd></>}
         <dt>设备默认格式</dt><dd>{formatLabel(mix)}</dd>
-        <dt>可选采样率</dt><dd>{rates.join("、")} Hz</dd>
-        <dt>可选输出格式</dt><dd>{samples.map(sampleLabel).join("、")}</dd>
-        {outputs?.bufferFrames && outputs.active === device.id && <>
-          <dt>请求缓冲</dt><dd>{outputs.bufferFrames} 帧（实际延迟由系统决定）</dd>
+        <dt>共享采样率</dt><dd>{rates.join("、")} Hz</dd>
+        <dt>共享输出格式</dt><dd>{samples.map(sampleLabel).join("、")}</dd>
+        {route?.bufferFrames && route.active === device.id && <>
+          <dt>{route.exclusive ? "设备缓冲" : "请求缓冲"}</dt><dd>{route.bufferFrames} 帧（实际延迟由系统决定）</dd>
         </>}
       </dl>
     </details>}
     {outputs && <>
       <label className="setting-line">
         <span>兼容模式<span className="view-sub">无法播放时可尝试开启。清除自定义格式，使用设备默认格式和系统缓冲。</span></span>
-        <input type="checkbox" checked={compatible} disabled={busy || !device}
+        <input type="checkbox" checked={compatible} disabled={busy || !device || exclusive}
           onChange={e => void select({ id: pref.id, mode: e.target.checked ? "compatible" : "auto" })} />
       </label>
       <div className="setting-line">

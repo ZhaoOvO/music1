@@ -26,7 +26,11 @@ pub enum AlistError {
 
 pub type Result<T> = std::result::Result<T, AlistError>;
 
-const AUDIO_EXTS: &[&str] = &["flac", "mp3", "m4a", "aac", "ogg", "wav", "alac"];
+pub const AUDIO_EXTS: &[&str] = &[
+    "flac", "ape", "wv", "wav", "wave", "w64", "aif", "aiff", "aifc", "alac", "tta", "dsf", "dff",
+    "mp3", "mp2", "mp1", "mpa", "m4a", "m4b", "aac", "adts", "ogg", "oga", "opus", "spx", "wma",
+    "mpc", "mka", "webm", "caf", "au", "snd", "ac3", "eac3", "ec3", "dts", "dtshd", "amr", "awb",
+];
 
 #[derive(Deserialize)]
 struct AlistEnvelope<T> {
@@ -248,7 +252,9 @@ impl AlistConnector {
             );
         }
 
-        let quality = if matches!(ext.as_str(), "flac" | "wav" | "alac") {
+        let quality = if matches!(ext.as_str(), "dsf" | "dff") {
+            Quality::HiRes
+        } else if matches!(ext.as_str(), "flac" | "ape" | "wv" | "wav" | "wave" | "w64" | "aif" | "aiff" | "aifc" | "alac" | "tta") {
             Quality::Lossless
         } else {
             Quality::High
@@ -266,7 +272,6 @@ impl AlistConnector {
         })
     }
 
-    /// Scans local disk folders using pure-Rust `lofty` tag parser (no external FFmpeg needed).
     pub fn scan_local_dirs(&self, dirs: &[String]) -> Result<usize> {
         let mut collected = Vec::new();
         for d in dirs {
@@ -317,6 +322,29 @@ fn walk_local_dir(dir: &Path, depth: usize, out: &mut Vec<Track>) -> std::io::Re
                 }
                 if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
                     album = al.into_owned();
+                }
+            }
+        } else if let Ok(audio) = karbon_audio::metadata::read_metadata(&path) {
+            let props = audio.properties;
+            duration_sec = props.duration().unwrap_or_default().as_secs() as u32;
+            if props.frames.is_none() && props.sample_rate > 0 {
+                use karbon_audio::prelude::{open_audio_decoder, AudioCodec};
+                if matches!(props.codec, AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Dts) {
+                    let rate = u64::from(props.sample_rate);
+                    if let Ok(frames) = open_audio_decoder(&path, Default::default())
+                        .and_then(|mut d| d.seek(rate * u64::from(u32::MAX)))
+                    {
+                        duration_sec = (frames / rate) as u32;
+                    }
+                }
+            }
+            for (value, field) in [
+                (audio.tags.title(), &mut title),
+                (audio.tags.artist(), &mut artist),
+                (audio.tags.album(), &mut album),
+            ] {
+                if let Some(text) = value.filter(|s| !s.trim().is_empty()) {
+                    text.clone_into(field);
                 }
             }
         }

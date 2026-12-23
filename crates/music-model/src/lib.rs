@@ -153,6 +153,25 @@ pub enum PlayMode {
     Shuffle,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OutputFormat {
+    pub rate: u32,
+    pub channels: u16,
+    pub sample: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputStatus {
+    pub active: Option<String>,
+    pub format: Option<OutputFormat>,
+    pub buffer_frames: Option<u32>,
+    pub exclusive: bool,
+    pub bit_perfect: bool,
+    pub dsd_driver: Option<String>,
+    pub using_fallback: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlayerStatus {
     pub current_track: Option<Track>,
@@ -164,11 +183,19 @@ pub struct PlayerStatus {
     pub cached_offline: bool,
     #[serde(default)]
     pub loading: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub pending_track: Option<Track>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub pending_seek_sec: Option<f64>,
     pub quality: Option<Quality>,
     pub format: Option<String>,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate_hz: Option<u32>,
     pub bit_depth: Option<u8>,
+    #[serde(skip_deserializing)]
+    pub output: OutputStatus,
+    #[serde(skip_deserializing)]
+    pub direct: bool,
     #[serde(default)]
     pub play_mode: PlayMode,
     /// None disables sleep; zero means stop after the current track.

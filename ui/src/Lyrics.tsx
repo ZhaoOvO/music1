@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ButtonHTMLAttributes } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { availableMonitors, currentMonitor, getCurrentWindow, monitorFromPoint, PhysicalPosition, PhysicalSize, Window as TauriWindow } from "@tauri-apps/api/window";
@@ -6,10 +6,10 @@ import {
   ChevronDown, ChevronLeft, ChevronRight, Copy, Disc3, FileUp, GripHorizontal, Languages, Loader2,
   Lock, LockOpen, Minus, MonitorPlay, Pause, Play, Plus, RotateCcw, Settings, SkipBack, SkipForward, X,
 } from "lucide-react";
-import { columns, layouts, LyricColors, LyricStyleSettings, useHighlight, Verse } from "./LyricStyle";
+import { columns, layouts, type LyricClock, LyricColors, LyricStyleSettings, TimedText, useHighlight, Verse } from "./LyricStyle";
 import { heights, lyricBounds, widths } from "./lyricBounds";
 import { api } from "./api";
-import { activeLyric, parseLyrics, seekSeconds } from "./lyricTiming";
+import { activeLyric, lyricPosition, lyricWords, parseLyrics, seekSeconds } from "./lyricTiming";
 import type { LyricLine } from "./lyricTiming";
 import { lyricChannel as channel, profile, usePreference } from "./preferences";
 import { nativeMenu } from "./ContextMenu";
@@ -81,15 +81,42 @@ function Tool({ title, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { t
   return <button type="button" className="icon-btn" title={title} aria-label={title} {...props} />;
 }
 
-function useLyricDisplay(lyrics: Lyrics, seconds: number, desktop = false, vertical = false) {
+export function useLyricClock({ lines, key }: Pick<Lyrics, "lines" | "key">, seconds: number, playing: boolean, desktop = false) {
+  const [advance, setAdvance] = usePreference(`lyrics.advance.${key}`, 0, -10000, 10000);
+  const [active, setActive] = useState(() => activeLyric(lines, seconds, advance));
+  const clock = useMemo<LyricClock>(() => ({ ms: 0, listeners: new Set() }), []);
+  const sampled = useMemo(() => performance.now(), [seconds, playing, key]);
+  useLayoutEffect(() => {
+    if (!lines.length) {
+      setActive(-1);
+      return;
+    }
+    const horizon = desktop ? 200 : 650;
+    let frame = 0, index: number | undefined;
+    function tick(now: number) {
+      const elapsed = now - sampled;
+      clock.ms = lyricPosition(seconds, elapsed, playing, advance, horizon);
+      if (index === undefined || lines[index + 1]?.ms <= clock.ms) {
+        index = activeLyric(lines, clock.ms / 1000, 0);
+        setActive(index);
+      }
+      for (const paint of clock.listeners) paint(clock.ms);
+      if (playing && elapsed < horizon) frame = requestAnimationFrame(tick);
+    }
+    tick(performance.now());
+    return () => cancelAnimationFrame(frame);
+  }, [lines, clock, sampled, seconds, playing, advance, desktop]);
+  return { active, clock, advance, setAdvance };
+}
+
+function useLyricDisplay(lyrics: Lyrics, seconds: number, playing: boolean, desktop = false, vertical = false) {
   const min = desktop ? 20 : 16;
   const max = desktop ? 46 : 32;
   const [size, setSize] = usePreference(vertical ? "lyrics.vSize" : desktop ? "lyrics.size" : "lyrics.stageSize", vertical ? 26 : desktop ? 34 : 20, min, max);
   const highlight = useHighlight(vertical);
   const [mode, setMode] = usePreference(vertical ? "lyrics.vPreview" : "lyrics.preview", vertical ? 3 : 1, 0, layouts.length - 1);
   const [translation, setTranslation] = usePreference("lyrics.translation", 1, 0, 1);
-  const [advance, setAdvance] = usePreference(`lyrics.advance.${lyrics.key}`, 0, -10000, 10000);
-  const active = activeLyric(lyrics.lines, seconds, advance);
+  const { active, clock, advance, setAdvance } = useLyricClock(lyrics, seconds, playing, desktop);
   const translate = Boolean(translation && lyrics.translated);
   const offset = `${advance > 0 ? "+" : ""}${(advance / 1000).toFixed(1)}s`;
   const controls = (
@@ -113,7 +140,7 @@ function useLyricDisplay(lyrics: Lyrics, seconds: number, desktop = false, verti
     </div>
   );
   const style = { "--lyrics-highlight": highlight.stage } as React.CSSProperties;
-  return { active, translate, advance, size, style, controls, mode, setMode };
+  return { active, clock, translate, advance, size, style, controls, mode, setMode };
 }
 
 function LyricMessage({ lyrics }: { lyrics: Lyrics }) {
@@ -123,9 +150,12 @@ function LyricMessage({ lyrics }: { lyrics: Lyrics }) {
   </div>;
 }
 
-const LyricList = memo(function LyricList({ lines, active, translate, advance, size }: {
-  lines: LyricLine[]; active: number; translate: boolean; advance: number; size: number;
+const LyricList = memo(function LyricList({ lines, active, clock, duration, translate, advance, size }: {
+  lines: LyricLine[]; active: number; clock: LyricClock; duration: number; translate: boolean; advance: number; size: number;
 }) {
+  const [karaoke] = usePreference("lyrics.karaoke", 1);
+  const words = useMemo(() => karaoke && lines[active] && lyricWords(lines[active], lines[active + 1]?.ms, duration),
+    [karaoke, lines, active, duration]);
   const current = useRef<HTMLButtonElement>(null);
   const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState("");
@@ -147,9 +177,11 @@ const LyricList = memo(function LyricList({ lines, active, translate, advance, s
     <div className="lyrics-lines" style={{ fontSize: size }} onWheel={() => setBrowsing(true)} onTouchMove={() => setBrowsing(true)}>
       {lines.map((line, i) => <button key={line.ms}
         ref={i === Math.max(0, active) ? current : null}
-        aria-current={active === i ? "true" : undefined} onClick={() => seek(line)}>
-        {line.text}
-        {translate && line.translation && <span>{line.translation}</span>}
+        aria-current={active === i ? "true" : undefined}
+        aria-label={active !== i ? undefined : translate && line.translation ? `${line.text} ${line.translation}` : line.text}
+        onClick={() => seek(line)}>
+        {active === i && words ? <TimedText clock={clock} words={words} text={line.text} /> : line.text}
+        {translate && line.translation && <span className="lyric-translation">{line.translation}</span>}
       </button>)}
     </div>
     {error && <div role="alert" className="lyrics-float">跳转失败：{error}</div>}
@@ -161,14 +193,14 @@ export function LyricsStage({ player, lyrics, onClose }: {
   player: PlayerStatus; lyrics: Lyrics; onClose: () => void;
 }) {
   const track = player.current_track;
-  const { active, translate, advance, size, style, controls } = useLyricDisplay(lyrics, player.position_sec);
+  const { active, clock, translate, advance, size, style, controls } = useLyricDisplay(lyrics, player.position_sec, player.playing);
   const file = useRef<HTMLInputElement>(null);
   const [notice, setNotice] = useState("");
   async function bind(input?: File) {
     try {
       if (input && input.size > 1024 * 1024) throw new Error("歌词不能超过 1 MB");
       const lrc = input ? new TextDecoder("utf-8", { fatal: true }).decode(await input.arrayBuffer()) : "";
-      if (input && !parseLyrics({ lrc, trans_lrc: null, roma_lrc: null }).length) throw new Error("未找到时间标签，请选择 UTF-8 同步 LRC 歌词");
+      if (input && !parseLyrics({ lrc, trans_lrc: null, roma_lrc: null }).length) throw new Error("未找到时间标签，请选择 UTF-8 纯文本同步歌词");
       await api.bindLyrics(lyrics.key, lrc);
       lyrics.retry();
       setNotice(input ? "已为这首歌保存歌词" : "已恢复自动匹配");
@@ -200,12 +232,12 @@ export function LyricsStage({ player, lyrics, onClose }: {
       <div title={track?.artist}>{track?.artist}</div>
       {player.active_source && <span className="gold-badge">{SOURCE_LABELS[player.active_source] || player.active_source}</span>}
       {track && <div className="lyric-actions">
-        <input hidden type="file" accept=".lrc" ref={file} onChange={e => {
+        <input hidden type="file" accept=".lrc,.yrc,.krc,.qrc,.txt" ref={file} onChange={e => {
           const chosen = e.target.files?.[0];
           if (chosen) bind(chosen);
           e.target.value = "";
         }} />
-        <button className="link-btn" onClick={() => file.current?.click()}><FileUp size={14} />导入 LRC</button>
+        <button className="link-btn" title="支持 UTF-8 纯文本 LRC、YRC、KRC 和 QRC" onClick={() => file.current?.click()}><FileUp size={14} />导入歌词</button>
         {lyrics.imported && <button className="link-btn" onClick={() => bind()}><RotateCcw size={14} />恢复匹配</button>}
         <button className="link-btn" disabled={!lyrics.lines.length} onClick={() =>
           navigator.clipboard.writeText(lyrics.lines.map(l => translate && l.translation ? `${l.text}\n${l.translation}` : l.text).join("\n"))
@@ -214,7 +246,8 @@ export function LyricsStage({ player, lyrics, onClose }: {
       {notice && <div role="status" className="view-sub">{notice}</div>}
     </div>
     {lyrics.message ? <LyricMessage lyrics={lyrics} /> :
-      <LyricList key={lyrics.key} lines={lyrics.lines} active={active} translate={translate} advance={advance} size={size} />}
+      <LyricList key={lyrics.key} lines={lyrics.lines} active={active} clock={clock} duration={player.duration_sec}
+        translate={translate} advance={advance} size={size} />}
   </section>;
 }
 
@@ -311,7 +344,7 @@ export function DesktopLyricsSettings({ onError }: { onError: (message: string) 
         if (window.confirm("恢复横排和竖排的默认样式？保留窗口位置和每首歌的校时。")) api.resetLyricStyle().catch(e => onError(String(e)));
       }}>恢复默认样式</button>
     </div>
-    <p className="view-sub">锁定后，鼠标移入歌词可点「解锁」，也可从播放栏、小窗或托盘解锁。横排和竖排分别记住位置、字号、配色和排版。</p>
+    <p className="view-sub">锁定后，鼠标移入歌词可点「解锁」，也可从播放栏或托盘解锁。横排和竖排分别记住位置、字号、配色和排版。</p>
     <LyricStyleSettings vertical={layout.vertical} />
   </div>;
 }
@@ -325,7 +358,7 @@ function DesktopContent({ sheet, seconds, playing, error, setError }: {
   const [vertical, orient] = usePreference("lyrics.vertical", 0);
   const choices = vertical ? columns : layouts;
   const lyrics = { ...sheet, retry: () => channel?.postMessage("retry") };
-  const { active, advance, controls, mode, setMode } = useLyricDisplay(lyrics, seconds, true, !!vertical);
+  const { active, clock, advance, controls, mode, setMode } = useLyricDisplay(lyrics, seconds, playing, true, !!vertical);
   const line = sheet.lines[active];
   async function control(action: string, value?: number) {
     setBusy(true);
@@ -355,7 +388,7 @@ function DesktopContent({ sheet, seconds, playing, error, setError }: {
       <Tool title="锁定桌面歌词并穿透鼠标" onClick={() => lock(1)}><Lock size={16} /></Tool>
       <Tool title="隐藏桌面歌词" onClick={() => show(0)}><X size={17} /></Tool>
     </div>
-    <Verse vertical={!!vertical} lines={sheet.lines} active={active} ms={seconds * 1000 + advance} duration={sheet.duration}
+    <Verse vertical={!!vertical} lines={sheet.lines} active={active} clock={clock} duration={sheet.duration}
       title={sheet.title} message={error || sheet.message} />
   </>;
 }

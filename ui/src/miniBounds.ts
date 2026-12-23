@@ -3,10 +3,10 @@ type Area = { position: Point; size: { width: number; height: number } };
 export type Edge = "left" | "right" | "top" | "bottom";
 
 // The desktop uses physical pixels, including negative coordinates on secondary screens.
-export function miniBounds(area: Area, scale: number, point?: Point, force = false) {
+export function miniBounds(area: Area, scale: number, point?: Point, force = false, queue = false) {
   const { x: left, y: top } = area.position;
   const px = (n: number) => Math.round(n * scale);
-  const width = px(352), height = px(106);
+  const width = px(352), height = queue ? Math.min(px(312), area.size.height, 1024) : px(106);
   const right = left + Math.max(0, area.size.width - width);
   const bottom = top + Math.max(0, area.size.height - height);
   let x = Math.max(left, Math.min(point?.x ?? right - px(40), right));

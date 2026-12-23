@@ -64,6 +64,6 @@ globalThis.plugin = {
     const lrc = resp.status === 200 ? resp.body : "";
     const hash = lrc.match(/\[hash:([a-f0-9]{32})\]/i)?.[1];
     if (hash && hash.toLowerCase() !== track.id.toLowerCase()) return { lrc: "" };
-    return { lrc: /\[\d+:\d+/.test(lrc) ? lrc : "" };
+    return { lrc: /\[\d+:\d+|\[\d+,\d+\]<\d+,\d+,\d+>/.test(lrc) ? lrc : "" };
   },
 };

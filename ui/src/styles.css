@@ -312,13 +312,14 @@ label.setting-line, .setting-line input { cursor: pointer; }
 .dock-play-btn { width: 39px; height: 39px; border-radius: 50%; }
 .dock-progress-row { width: 100%; max-width: 490px; gap: 10px; font-size: 11px; color: var(--text-sub); }
 .qq-range { flex: 1; width: 100%; margin: 0; min-width: 0; height: 16px; appearance: none; background: linear-gradient(to right, var(--gold) var(--filled), var(--line-strong) var(--filled)) center / 100% 3px no-repeat; cursor: pointer; }
+.dock-progress-row .qq-range { touch-action: none; }
 .qq-range:disabled { cursor: default; }
 .qq-range::-webkit-slider-thumb { appearance: none; border-radius: 50%; width: 10px; height: 10px; background: var(--text-main); }
 .dock-right { gap: 6px; justify-content: flex-end; }
-.speed-label { font-size: 11px; font-weight: 600; }
+.direct-level { font-size: 11px; font-weight: 600; white-space: nowrap; }
 .timer-state { display: flex; justify-content: space-between; color: var(--gold-bright); padding: 8px 6px 14px; }
 .sound-options { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 8px; }
-.sound .sound-options:not(.tabular) { grid-template-columns: repeat(3, 1fr); }
+.sound .sound-options { grid-template-columns: repeat(3, 1fr); }
 .sound-options button { font-size: 13px; height: 34px; background: var(--bg-tile); border-radius: 6px; }
 .sound-options button:hover { background: var(--bg-tile-hover); }
 .sq-badge-btn, .lyric-word-btn { height: 26px; border-radius: 5px; font-size: 12px; font-weight: 600; }

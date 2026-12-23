@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check, ChevronDown, Heart, ListMusic, Loader2, Music2, Pause, Play, Repeat, Repeat1,
   Shuffle, SkipBack, SkipForward, SlidersHorizontal, Timer, Volume2, VolumeX, X,
 } from "lucide-react";
 import { DesktopLyricsButton } from "./Lyrics";
+import { outputLabel } from "./OutputSettings";
 import { api } from "./api";
 import { profile } from "./preferences";
 import { SOURCE_LABELS, standalone, type PlayerStatus, type Quality, type Track } from "./types";
@@ -16,7 +17,7 @@ const presets = {
   original: "原声", bass: "重低音", vocal: "人声", treble: "明亮", pop: "流行",
   rock: "摇滚", classical: "古典", jazz: "爵士", electronic: "电子",
 };
-const menus = { quality: "首选音质", source: "切换音源", sound: "音效与倍速", timer: "定时暂停" };
+const menus = { quality: "首选音质", source: "切换音源", sound: "音效", timer: "定时暂停" };
 
 export function fmtTime(sec: number) {
   const time = Number.isFinite(sec) ? Math.max(0, Math.floor(sec)) : 0;
@@ -52,14 +53,29 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
   const [drag, setDrag] = useState<number | null>(null);
   const time = drag ?? player.position_sec;
   const max = player.duration_sec || 1;
+  const target = (event: React.PointerEvent<HTMLInputElement>) => {
+    const { left, width } = event.currentTarget.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (event.clientX - left) / width)) * max;
+  };
   return <div className="dock-progress-row tabular">
     <span>{fmtTime(time)}</span>
     <input className="qq-range" type="range" aria-label="播放进度" min={0} max={max} step={0.1} disabled={!player.duration_sec}
       value={Math.min(time, max)} style={{ "--filled": `${100 * Math.min(time / max, 1)}%` } as React.CSSProperties}
-      onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); setDrag(Number(e.currentTarget.value)); }}
-      onPointerUp={e => { control("seek", Number(e.currentTarget.value)); setDrag(null); }}
-      onPointerCancel={() => setDrag(null)}
-      onChange={e => drag === null ? control("seek", Number(e.target.value)) : setDrag(Number(e.target.value))} />
+      aria-valuetext={`${fmtTime(time)} / ${fmtTime(player.duration_sec)}`}
+      onPointerDown={e => {
+        if (!e.isPrimary || e.button !== 0) return;
+        e.preventDefault();
+        e.currentTarget.focus();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setDrag(target(e));
+      }}
+      onPointerMove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) setDrag(target(e)); }}
+      onPointerUp={e => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) control("seek", target(e));
+        setDrag(null);
+      }}
+      onLostPointerCapture={() => setDrag(null)}
+      onChange={e => { if (drag === null) control("seek", Number(e.target.value)); }} />
     <span>{fmtTime(player.duration_sec)}</span>
   </div>;
 }
@@ -67,11 +83,10 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
  export function PlayerBar({ player, pending, quality, liked, lyricsOpen, queueOpen, setTimer, control, changeQuality, switchSource, toggleLike, toggleLyrics, toggleQueue, songMenu, onError }: Props) {
   const [panel, setPanel] = useState<keyof typeof menus | null>(null);
   const [preset, setPreset] = useState(profile.prefs.preset);
-  const [speed, setSpeed] = useState(profile.prefs.speed);
   const remaining = player.sleep_remaining_sec;
   const sleepLabel = remaining === null ? "定时暂停" : remaining ? `${fmtTime(remaining)} 后暂停` : "播完本首暂停";
   const [candidates, setCandidates] = useState<Track[] | null>(null);
-  const lastVolume = useRef(0.85);
+  const direct = player.direct;
   const current = player.current_track;
   const track = pending ?? current;
   const key = current && `${current.source}:${current.id}`;
@@ -82,7 +97,7 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
   const specs = [player.format?.toUpperCase(), player.bitrate_kbps && `${player.bitrate_kbps} kbps`,
     player.sample_rate_hz && `${player.sample_rate_hz / 1000} kHz`, player.bit_depth && `${player.bit_depth} bit`].filter(Boolean).join(" · ");
 
-  useEffect(() => { setPanel(null); }, [key]);
+  useEffect(() => { setPanel(null); }, [key, direct]);
   useEffect(() => {
     if (!panel) return;
     const close = (e: KeyboardEvent) => { if (e.key === "Escape") setPanel(null); };
@@ -132,25 +147,24 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
           <button className="icon-btn" disabled={!player.queue.length} title="下一首 (Ctrl+→)" onClick={() => control("next")}><SkipForward size={19} fill="currentColor" /></button>
           <button className={`icon-btn ${queueOpen ? "active" : ""}`} title={`播放队列 (${player.queue.length})`} aria-expanded={queueOpen} onClick={toggleQueue}><ListMusic size={19} /></button>
         </div>
-        <Progress key={key} player={player} control={control} />
+        <Progress key={track && `${track.source}:${track.id}`} player={player} control={control} />
       </div>
       <div className="dock-right">
           <button className={`icon-btn ${remaining !== null ? "active" : ""}`} title={sleepLabel} aria-expanded={panel === "timer"} onClick={() => setPanel("timer")}><Timer size={17} /></button>
-          <button className={`icon-btn ${speed !== 1 || preset !== "original" ? "active" : ""}`} title={menus.sound} aria-label={menus.sound} aria-expanded={panel === "sound"} onClick={() => setPanel("sound")}>
-            {speed === 1 ? <SlidersHorizontal size={17} /> : <span className="speed-label">{speed}×</span>}
-          </button>
+          {!direct && <button className={`icon-btn ${preset !== "original" ? "active" : ""}`} title={menus.sound} aria-label={menus.sound} aria-expanded={panel === "sound"} onClick={() => setPanel("sound")}>
+            <SlidersHorizontal size={17} />
+          </button>}
           <button className="sq-badge-btn" disabled={!quality} title="播放音质" aria-expanded={panel === "quality"} onClick={() => setPanel("quality")}>
             {current ? (player.quality ? qualities[player.quality] : player.format?.toUpperCase() || "音质") : quality ? qualities[quality] : "音质"}
           </button>
           <button className={`lyric-word-btn ${lyricsOpen ? "active" : ""}`} title="歌词 (Ctrl+L)" aria-pressed={lyricsOpen} onClick={toggleLyrics}>词</button>
         <DesktopLyricsButton onError={onError} />
         <div className="vol-wrap">
-          <button className="icon-btn" title={player.volume ? "静音" : "取消静音"} onClick={() => {
-            if (player.volume) lastVolume.current = player.volume;
-            control("volume", player.volume ? 0 : lastVolume.current);
-          }}>{player.volume ? <Volume2 size={17} /> : <VolumeX size={17} />}</button>
-          <input aria-label="音量" title={`音量 ${Math.round(player.volume * 100)}%`} className="qq-range" type="range" min={0} max={1.2} step={0.01}
-            value={player.volume} style={{ "--filled": `${player.volume / 1.2 * 100}%` } as React.CSSProperties} onChange={e => control("volume", Number(e.target.value))} />
+          <button className="icon-btn" title={player.volume ? "静音" : direct ? "取消静音（全电平输出）" : "取消静音"}
+            onClick={() => control("mute")}>{player.volume ? <Volume2 size={17} /> : <VolumeX size={17} />}</button>
+          {direct ? <span className="direct-level" role="status" title="直通时请用硬件调节音量">{player.volume ? "直通 · 全电平" : "直通 · 静音"}</span> :
+            <input aria-label="音量" aria-valuetext={`${Math.round(player.volume * 100)}%`} title={`音量 ${Math.round(player.volume * 100)}%`} className="qq-range" type="range" min={0} max={1} step={0.01}
+              value={player.volume} style={{ "--filled": `${player.volume * 100}%` } as React.CSSProperties} onChange={e => control("volume", Number(e.target.value))} />}
         </div>
       </div>
       {panel && <>
@@ -158,6 +172,10 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
         <section className={`player-menu ${panel}`} aria-label={menus[panel]}>
           <div className="menu-heading"><strong>{menus[panel]}</strong><button className="icon-btn" title="关闭" onClick={() => setPanel(null)}><X size={15} /></button></div>
           {current && (panel === "quality" || panel === "source") && <p>{[source, player.quality && qualities[player.quality], specs].filter(Boolean).join(" · ") || "音频参数未知"}</p>}
+          {panel === "quality" && player.output?.format && <p style={{ overflowWrap: "anywhere" }}>
+            {outputLabel(player.output, player.format)}
+            {player.output.usingFallback && "（备用输出）"}
+          </p>}
           {panel === "timer" ? <>
             {remaining !== null && <div className="timer-state tabular">{sleepLabel}<button className="link-btn" onClick={() => setTimer(null)}>取消定时</button></div>}
             <button className="menu-item" disabled={!current || loading} aria-pressed={remaining === 0} onClick={() => setTimer(0)}>播完本首暂停{remaining === 0 && <Check size={15} />}</button>
@@ -170,12 +188,6 @@ export function Progress({ player, control }: { player: Pick<PlayerStatus, "posi
               {Object.entries(presets).map(([id, label]) => <button key={id} aria-pressed={id === preset}
                 onClick={() => api.setEffect(id).then(() => setPreset(id)).catch(e => onError(String(e)))}>{label}</button>)}
             </div>
-            <p>播放速度</p>
-            <div className="sound-options tabular">
-              {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(rate => <button key={rate} aria-pressed={speed === rate}
-                onClick={() => api.setSpeed(rate).then(() => setSpeed(rate)).catch(e => onError(String(e)))}>{rate}×</button>)}
-            </div>
-            <p>倍速会改变音调，歌词按歌曲进度同步。</p>
           </> : panel === "quality" ? <>
             {(Object.keys(qualities) as Quality[]).map(id => <button key={id} className="menu-item" disabled={loading} aria-pressed={id === quality} onClick={() => {
               setPanel(null); changeQuality(id);
