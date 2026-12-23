@@ -350,7 +350,7 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
   writing-mode: vertical-rl;
   text-orientation: mixed;
   height: 100%;
-  padding: 14px 7px;
+  padding: 4px 12px 4px 4px;
   gap: 2px;
   justify-self: end;
 }
@@ -359,11 +359,32 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
   flex: none;
   block-size: 1.3em;
   overflow: hidden;
-  text-align: var(--verse-align);
+  --line-align: var(--verse-align);
+  text-align: var(--line-align);
 }
 .desktop-verse:not(.reverse) .verse-line + .verse-line,
-.desktop-verse.reverse .verse-line:first-child { text-align: var(--verse-second); }
+.desktop-verse.reverse .verse-line:first-child { --line-align: var(--verse-second); }
 .verse-line > span { position: relative; display: block; inline-size: max-content; min-inline-size: 100%; padding-inline: 5px; }
+.vertical .verse-line { display: flex; justify-content: safe var(--line-align); }
+.vertical .verse-line > span { flex: none; min-inline-size: 0; }
+.vertical .verse-line:first-child { --sung: 100%; }
+.vertical [data-column] { color: var(--unsung); }
+.vertical [data-column]::after {
+  content: attr(data-column) / "";
+  position: absolute;
+  inset: 0;
+  padding-inline: inherit;
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+  color: transparent;
+  --tip: color-mix(in srgb, var(--unsung) 25%, white);
+  --middle: color-mix(in srgb, var(--unsung) 76%, #00468f);
+  background-image:
+    linear-gradient(to bottom, color-mix(in srgb, var(--lyrics-highlight) 50%, white),
+      var(--lyrics-highlight) min(1.25em, var(--sung, 0px)), var(--lyrics-highlight) var(--sung, 0px), transparent var(--sung, 0px)),
+    linear-gradient(to bottom, var(--tip), var(--unsung) 30%, var(--middle) 52%, var(--unsung) 75%, var(--tip));
+  background-clip: text;
+}
 .verse-line + .verse-line, .lyric-word { color: var(--unsung); }
 .lyric-word { position: relative; display: inline-block; max-inline-size: 100%; }
 .lyric-word > span {
@@ -375,7 +396,6 @@ html.lyrics-window, .lyrics-window body, .lyrics-window #root { background: tran
   clip-path: inset(0 calc(100% - var(--sung, 0%)) 0 0);
   user-select: none;
 }
-.vertical .lyric-word > span { clip-path: inset(0 0 calc(100% - var(--sung, 0%)) 0); }
 @media (max-height: 596px) {
   .portrait .desktop-tools .icon-btn { height: 26px; }
   .portrait .desktop-tools > span { height: 24px; }

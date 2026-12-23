@@ -255,7 +255,7 @@ const unsetPosition = -1_000_000;
 
 function useDesktopLayout() {
   const [vertical, orient] = usePreference("lyrics.vertical", 0);
-  const [length] = usePreference(vertical ? "lyrics.height" : "lyrics.width", vertical ? 2 : 1, 0, (vertical ? heights : widths).length - 1);
+  const [length] = usePreference(vertical ? "lyrics.height" : "lyrics.width", 1, 0, (vertical ? heights : widths).length - 1);
   const [screen] = usePreference("lyrics.monitor", 0, 0, 100);
   const [cover] = usePreference("lyrics.overTaskbar", 0);
   const prefix = vertical ? "lyrics.portrait" : "lyrics.desktop";
