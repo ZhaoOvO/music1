@@ -1,0 +1,38 @@
+# Rust, Tauri and frontend builds. Keep Cargo.lock and pnpm-lock.yaml.
+/target/
+/src-tauri/target/
+/src-tauri/gen/
+node_modules/
+/ui/dist/
+
+# Local profiles, credentials and media copied into the checkout
+.music1/
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite*
+preferences.json
+*.log
+*.key
+*.pfx
+*.p12
+*.pem
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.ogg
+*.opus
+*.aac
+*.ape
+*.lrc
+
+# OS and editor state
+.DS_Store
+Thumbs.db
+.idea/
+.vs/

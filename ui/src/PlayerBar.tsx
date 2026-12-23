@@ -1,0 +1,194 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Check, ChevronDown, Heart, ListMusic, Loader2, Music2, Pause, Play, Repeat, Repeat1,
+  Shuffle, SkipBack, SkipForward, SlidersHorizontal, Timer, Volume2, VolumeX, X,
+} from "lucide-react";
+import { DesktopLyricsButton } from "./Lyrics";
+import { api } from "./api";
+import { profile } from "./preferences";
+import { SOURCE_LABELS, standalone, type PlayerStatus, type Quality, type Track } from "./types";
+
+export const qualities: Record<Quality, string> = {
+  standard: "标准", high: "高品质", lossless: "无损", hires: "Hi-Res",
+};
+const modes = { list: "列表循环", single: "单曲循环", shuffle: "随机播放" };
+const presets = {
+  original: "原声", bass: "重低音", vocal: "人声", treble: "明亮", pop: "流行",
+  rock: "摇滚", classical: "古典", jazz: "爵士", electronic: "电子",
+};
+const menus = { quality: "首选音质", source: "切换音源", sound: "音效与倍速", timer: "定时暂停" };
+
+export function fmtTime(sec: number) {
+  const time = Number.isFinite(sec) ? Math.max(0, Math.floor(sec)) : 0;
+  return `${String(Math.floor(time / 60)).padStart(2, "0")}:${String(time % 60).padStart(2, "0")}`;
+}
+
+export function Cover({ src, className, size = 18 }: { src?: string | null; className: string; size?: number }) {
+  const [failed, setFailed] = useState<string>();
+  return src && src !== failed ? (
+    <img className={className} src={src} alt="" referrerPolicy="no-referrer" loading="lazy" onError={() => setFailed(src)} />
+  ) : <span className={className}><Music2 size={size} strokeWidth={1.6} /></span>;
+}
+
+interface Props {
+  player: PlayerStatus;
+  pending: Track | null;
+  quality?: Quality;
+  liked: boolean;
+  lyricsOpen: boolean;
+  queueOpen: boolean;
+  setTimer: (seconds: number | null) => void;
+  control: (action: string, value?: number) => void;
+  changeQuality: (quality: Quality) => void;
+  switchSource: (source: Track) => void;
+   songMenu: React.MouseEventHandler;
+  toggleLike: () => void;
+  toggleLyrics: () => void;
+  toggleQueue: () => void;
+  onError: (message: string) => void;
+}
+
+export function Progress({ player, control }: { player: Pick<PlayerStatus, "position_sec" | "duration_sec">; control: Props["control"] }) {
+  const [drag, setDrag] = useState<number | null>(null);
+  const time = drag ?? player.position_sec;
+  const max = player.duration_sec || 1;
+  return <div className="dock-progress-row tabular">
+    <span>{fmtTime(time)}</span>
+    <input className="qq-range" type="range" aria-label="播放进度" min={0} max={max} step={0.1} disabled={!player.duration_sec}
+      value={Math.min(time, max)} style={{ "--filled": `${100 * Math.min(time / max, 1)}%` } as React.CSSProperties}
+      onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); setDrag(Number(e.currentTarget.value)); }}
+      onPointerUp={e => { control("seek", Number(e.currentTarget.value)); setDrag(null); }}
+      onPointerCancel={() => setDrag(null)}
+      onChange={e => drag === null ? control("seek", Number(e.target.value)) : setDrag(Number(e.target.value))} />
+    <span>{fmtTime(player.duration_sec)}</span>
+  </div>;
+}
+
+ export function PlayerBar({ player, pending, quality, liked, lyricsOpen, queueOpen, setTimer, control, changeQuality, switchSource, toggleLike, toggleLyrics, toggleQueue, songMenu, onError }: Props) {
+  const [panel, setPanel] = useState<keyof typeof menus | null>(null);
+  const [preset, setPreset] = useState(profile.prefs.preset);
+  const [speed, setSpeed] = useState(profile.prefs.speed);
+  const remaining = player.sleep_remaining_sec;
+  const sleepLabel = remaining === null ? "定时暂停" : remaining ? `${fmtTime(remaining)} 后暂停` : "播完本首暂停";
+  const [candidates, setCandidates] = useState<Track[] | null>(null);
+  const lastVolume = useRef(0.85);
+  const current = player.current_track;
+  const track = pending ?? current;
+  const key = current && `${current.source}:${current.id}`;
+  const loading = !!pending || player.loading;
+  const source = player.active_source && (SOURCE_LABELS[player.active_source] || player.active_source);
+  const mode = player.play_mode;
+  const ModeIcon = mode === "list" ? Repeat : mode === "single" ? Repeat1 : Shuffle;
+  const specs = [player.format?.toUpperCase(), player.bitrate_kbps && `${player.bitrate_kbps} kbps`,
+    player.sample_rate_hz && `${player.sample_rate_hz / 1000} kHz`, player.bit_depth && `${player.bit_depth} bit`].filter(Boolean).join(" · ");
+
+  useEffect(() => { setPanel(null); }, [key]);
+  useEffect(() => {
+    if (!panel) return;
+    const close = (e: KeyboardEvent) => { if (e.key === "Escape") setPanel(null); };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [panel]);
+  useEffect(() => {
+    if (panel !== "source" || !current) return;
+    let stale = false;
+    setCandidates(null);
+    api.sourceOptions(current).then(items => { if (!stale) setCandidates(items); }).catch(err => {
+      if (!stale) { setPanel(null); onError(String(err)); }
+    });
+    return () => { stale = true; };
+  }, [panel, key]);
+
+  return (
+    <footer className="qq-dock">
+       <div className="dock-left" onContextMenu={songMenu}>
+        <button className="cover-btn" title="打开歌词" disabled={!current} onClick={toggleLyrics}>
+          <Cover src={track?.cover_url} className="dock-cover" size={22} />
+        </button>
+        <div className="dock-meta">
+          <div className="dock-song-line">
+            <strong className="truncate" title={track?.title}>{track?.title || "还没有播放歌曲"}</strong>
+            {current && !pending && <button title={liked ? "取消喜欢" : "喜欢"} className={`heart-btn ${liked ? "liked" : ""}`} onClick={toggleLike}>
+              <Heart size={15} fill={liked ? "currentColor" : "none"} />
+            </button>}
+          </div>
+          <div className="dock-info">
+            {loading ? <span className="truncate">正在获取音频…</span> : current ? <>
+              <span className="truncate">{current.artist || "未知歌手"}</span>
+              <button className="source-control" title="查看或切换播放音源" aria-expanded={panel === "source"} onClick={() => setPanel("source")}>
+                {player.cached_offline && source !== "本地" && source !== "离线缓存" ? "缓存 · " : ""}{source || "待续播"}<ChevronDown size={12} />
+              </button>
+            </> : "搜索歌曲，或从曲库开始播放"}
+          </div>
+        </div>
+      </div>
+      <div className="dock-center">
+        <div className="dock-controls">
+          <button className="icon-btn" title={`${modes[mode]}，点击切换`} onClick={() => control("mode")}><ModeIcon size={17} /></button>
+          <button className="icon-btn" disabled={!player.queue.length} title="上一首 (Ctrl+←)" onClick={() => control("prev")}><SkipBack size={19} fill="currentColor" /></button>
+          <button className="dock-play-btn" disabled={!current && loading} title={player.playing ? "暂停 (空格)" : "播放 (空格)"} onClick={() => control("toggle")}>
+            {loading && !current ? <Loader2 size={19} className="spin" /> : player.playing ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" />}
+          </button>
+          <button className="icon-btn" disabled={!player.queue.length} title="下一首 (Ctrl+→)" onClick={() => control("next")}><SkipForward size={19} fill="currentColor" /></button>
+          <button className={`icon-btn ${queueOpen ? "active" : ""}`} title={`播放队列 (${player.queue.length})`} aria-expanded={queueOpen} onClick={toggleQueue}><ListMusic size={19} /></button>
+        </div>
+        <Progress key={key} player={player} control={control} />
+      </div>
+      <div className="dock-right">
+          <button className={`icon-btn ${remaining !== null ? "active" : ""}`} title={sleepLabel} aria-expanded={panel === "timer"} onClick={() => setPanel("timer")}><Timer size={17} /></button>
+          <button className={`icon-btn ${speed !== 1 || preset !== "original" ? "active" : ""}`} title={menus.sound} aria-label={menus.sound} aria-expanded={panel === "sound"} onClick={() => setPanel("sound")}>
+            {speed === 1 ? <SlidersHorizontal size={17} /> : <span className="speed-label">{speed}×</span>}
+          </button>
+          <button className="sq-badge-btn" disabled={!quality} title="播放音质" aria-expanded={panel === "quality"} onClick={() => setPanel("quality")}>
+            {current ? (player.quality ? qualities[player.quality] : player.format?.toUpperCase() || "音质") : quality ? qualities[quality] : "音质"}
+          </button>
+          <button className={`lyric-word-btn ${lyricsOpen ? "active" : ""}`} title="歌词 (Ctrl+L)" aria-pressed={lyricsOpen} onClick={toggleLyrics}>词</button>
+        <DesktopLyricsButton onError={onError} />
+        <div className="vol-wrap">
+          <button className="icon-btn" title={player.volume ? "静音" : "取消静音"} onClick={() => {
+            if (player.volume) lastVolume.current = player.volume;
+            control("volume", player.volume ? 0 : lastVolume.current);
+          }}>{player.volume ? <Volume2 size={17} /> : <VolumeX size={17} />}</button>
+          <input aria-label="音量" title={`音量 ${Math.round(player.volume * 100)}%`} className="qq-range" type="range" min={0} max={1.2} step={0.01}
+            value={player.volume} style={{ "--filled": `${player.volume / 1.2 * 100}%` } as React.CSSProperties} onChange={e => control("volume", Number(e.target.value))} />
+        </div>
+      </div>
+      {panel && <>
+        <div className="dismiss-layer" onClick={() => setPanel(null)} />
+        <section className={`player-menu ${panel}`} aria-label={menus[panel]}>
+          <div className="menu-heading"><strong>{menus[panel]}</strong><button className="icon-btn" title="关闭" onClick={() => setPanel(null)}><X size={15} /></button></div>
+          {current && (panel === "quality" || panel === "source") && <p>{[source, player.quality && qualities[player.quality], specs].filter(Boolean).join(" · ") || "音频参数未知"}</p>}
+          {panel === "timer" ? <>
+            {remaining !== null && <div className="timer-state tabular">{sleepLabel}<button className="link-btn" onClick={() => setTimer(null)}>取消定时</button></div>}
+            <button className="menu-item" disabled={!current || loading} aria-pressed={remaining === 0} onClick={() => setTimer(0)}>播完本首暂停{remaining === 0 && <Check size={15} />}</button>
+            <div className="sound-options">
+              {[15, 30, 45, 60].map(m => <button key={m} onClick={() => setTimer(m * 60)}>{m} 分钟</button>)}
+            </div>
+            <p>到时暂停播放，保留队列和进度。</p>
+          </> : panel === "sound" ? <>
+            <div className="sound-options">
+              {Object.entries(presets).map(([id, label]) => <button key={id} aria-pressed={id === preset}
+                onClick={() => api.setEffect(id).then(() => setPreset(id)).catch(e => onError(String(e)))}>{label}</button>)}
+            </div>
+            <p>播放速度</p>
+            <div className="sound-options tabular">
+              {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(rate => <button key={rate} aria-pressed={speed === rate}
+                onClick={() => api.setSpeed(rate).then(() => setSpeed(rate)).catch(e => onError(String(e)))}>{rate}×</button>)}
+            </div>
+            <p>倍速会改变音调，歌词按歌曲进度同步。</p>
+          </> : panel === "quality" ? <>
+            {(Object.keys(qualities) as Quality[]).map(id => <button key={id} className="menu-item" disabled={loading} aria-pressed={id === quality} onClick={() => {
+              setPanel(null); changeQuality(id);
+            }}><span>{qualities[id]}</span>{id === quality && <Check size={16} />}</button>)}
+            <p>这是全局首选音质。在「音源管理」单独设置的平台优先使用自己的音质。本地和网盘播放原文件。</p>
+          </> : candidates === null ? <p>正在匹配同一版本…</p> : candidates.length === 0 ? <p>未找到其他版本，可在搜索页选择平台。</p> : <>
+            {candidates.map(t => <button className="menu-item" key={`${t.source}:${t.id}`} onClick={() => { setPanel(null); switchSource(t); }}>
+              <span className="truncate">{SOURCE_LABELS[t.source] || t.source} · {t.title}</span>{t.source === player.active_source && <Check size={16} />}
+            </button>)}
+            <p>{current && standalone(current.source) ? "此内容仅使用原平台音频，不自动换源。" : "优先尝试所选音源，成功后记住。不可用时自动换源。"}</p>
+          </>}
+        </section>
+      </>}
+    </footer>
+  );
+}

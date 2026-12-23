@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/music-model",
+    "crates/music-storage",
+    "crates/music-script",
+    "crates/music-alist",
+    "crates/music-audio",
+    "crates/music-agent",
+    "crates/music-aggregator",
+    "src-tauri",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+

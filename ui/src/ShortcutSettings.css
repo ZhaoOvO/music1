@@ -1,0 +1,6 @@
+.shortcuts .section-title-row { margin: 24px 0 7px; }
+.shortcuts .section-title-row h2 { margin: 0; }
+.shortcuts .shortcut-row { display: grid; grid-template-columns: minmax(0, 1fr) min(50%, 200px) auto; padding-block: 8px; }
+.shortcuts .shortcut-row .qq-btn { height: auto; min-height: 35px; padding: 6px 10px; white-space: normal; }
+.shortcuts .shortcut-row .qq-btn[aria-pressed="true"] { color: var(--gold-bright); background: var(--bg-tile-active); outline: 2px solid var(--gold); }
+.shortcuts .shortcut-conflict { color: var(--gold-bright); }

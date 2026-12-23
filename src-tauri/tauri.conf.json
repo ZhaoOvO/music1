@@ -1,0 +1,89 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Music1",
+  "version": "0.10.0",
+  "identifier": "com.music1.aggregator",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "Music1",
+        "width": 1220,
+        "height": 780,
+        "minWidth": 980,
+        "minHeight": 650,
+        "decorations": false,
+        "center": true
+      },
+      {
+        "label": "mini",
+        "create": false,
+        "title": "Music1 · 迷你播放器",
+        "width": 352,
+        "height": 106,
+        "visible": false,
+        "focus": false,
+        "alwaysOnTop": true,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "resizable": false,
+        "minimizable": false,
+        "maximizable": false,
+        "skipTaskbar": true
+      },
+       {
+         "label": "volume",
+         "create": false,
+         "title": "Music1 · 音量",
+         "width": 210,
+         "height": 56,
+         "visible": false,
+         "focus": false,
+         "focusable": false,
+         "alwaysOnTop": true,
+         "transparent": true,
+         "decorations": false,
+         "shadow": false,
+         "resizable": false,
+         "skipTaskbar": true
+       },
+      {
+        "label": "desktop-lyrics",
+        "create": false,
+        "title": "Music1 · 桌面歌词",
+        "width": 820,
+        "height": 180,
+        "visible": false,
+        "focus": false,
+        "center": true,
+        "alwaysOnTop": true,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "resizable": false,
+        "minimizable": false,
+        "skipTaskbar": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self' ipc: http://ipc.localhost; base-uri 'none'; object-src 'none'; frame-src 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:5173; base-uri 'none'; object-src 'none'; frame-src 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

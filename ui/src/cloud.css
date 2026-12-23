@@ -1,0 +1,16 @@
+.cloud-scan, .list-next { color: var(--text-sub); font-size: 13px; }
+.cloud-scan .button-row { flex-wrap: wrap; min-height: 36px; gap: 4px 12px; }
+.cloud-scan .link-btn { min-height: 30px; }
+.cloud-scan .truncate { flex: 1; }
+.cloud-scan [role="status"] { color: var(--text-main); }
+.cloud-scan [role="alert"], .list-next[role="alert"] { color: var(--error); overflow-wrap: anywhere; user-select: text; }
+.cloud-nav { position: sticky; top: -16px; z-index: 2; height: 44px; background: var(--bg-root); border-bottom: 1px solid var(--line-soft); }
+.cloud-browser .song-list-head { top: 28px; }
+.cloud-crumbs { display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: thin; color: var(--text-sub); }
+.cloud-crumbs > * { flex: none; max-width: min(28ch, 100%); }
+.cloud-crumbs button { min-height: 30px; outline-offset: -2px; }
+.cloud-crumbs button:hover { color: var(--gold-bright); }
+.cloud-crumbs strong { color: var(--text-main); }
+.cloud-folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: 2px 16px; margin-block: 8px 16px; }
+.cloud-folders svg { color: var(--gold-bright); }
+.list-next { display: flex; align-items: center; justify-content: center; gap: 12px; padding-block: 14px; min-height: 64px; }

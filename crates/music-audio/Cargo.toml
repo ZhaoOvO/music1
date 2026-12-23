@@ -1,0 +1,26 @@
+[package]
+name = "music-audio"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+music-model = { path = "../music-model" }
+music-storage = { path = "../music-storage" }
+serde = { version = "1", features = ["derive"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
+lofty = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "gzip"] }
+futures-util = "0.3"
+aes = "0.8"
+ctr = "0.9"
+cipher = "0.4"
+sha2 = "0.10"
+hex = "0.4"
+tokio = { version = "1", features = ["fs", "io-util", "rt-multi-thread", "sync"] }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }

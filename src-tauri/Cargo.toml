@@ -1,0 +1,27 @@
+[package]
+name = "music1-desktop"
+version = "0.10.0"
+description = "Cross-platform Aggregated Music Player & Alist Cloud Audio Hub"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+music-model = { path = "../crates/music-model" }
+music-storage = { path = "../crates/music-storage" }
+music-script = { path = "../crates/music-script" }
+music-alist = { path = "../crates/music-alist" }
+music-audio = { path = "../crates/music-audio" }
+music-agent = { path = "../crates/music-agent" }
+music-aggregator = { path = "../crates/music-aggregator" }
+tauri = { version = "2", features = ["tray-icon"] }
+lofty = "0.22"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
