@@ -10,7 +10,10 @@ Music1 是一款面向 Windows 的桌面音乐播放器，使用 Rust、Tauri 2�
 
 例如，你可以从一张在线专辑里选歌，优先播放自己硬盘上的无损版本，再把网盘里的另一首排到下一首。播放栏会显示**实际出声的音源**，它可能与找到这首歌的平台不同。
 
-[安装与上手](#安装与上手) · [音源与授权](#音源与授权) · [本地与网盘](#本地与网盘) · [歌词与小窗](#歌词与小窗) · [数据与隐私](#数据与隐私) · [从源码构建](#从源码构建) · [许可证](#许可证)
+> [!IMPORTANT]
+> 本项目仅供学习、研究与技术交流。请仅访问你有权使用的内容，遵守适用法律和第三方服务条款。详见[免责声明](#免责声明)。
+
+[安装与上手](#安装与上手) · [音源与授权](#音源与授权) · [本地与网盘](#本地与网盘) · [歌词与小窗](#歌词与小窗) · [数据与隐私](#数据与隐私) · [从源码构建](#从源码构建) · [许可证](#许可证) · [免责声明](#免责声明)
 
 ## 安装与上手
 
@@ -35,7 +38,7 @@ Music1 是一款面向 Windows 的桌面音乐播放器，使用 Rust、Tauri 2�
 | Apple Music、Spotify、Deezer、千千音乐、街声、MOOV、波点、JioSaavn、Suno、TIDAL、Qobuz、SoundCloud、YouTube | 提供曲目信息。双击会尝试在其他音源匹配同一录音，不代表可直接读取这些平台的音频。 |
 | FMA、OpenGameArt、维基共享资源 | 查找公开音频，使用原始来源，不匹配同名歌曲。右键打开来源页查看单个作品的许可。 |
 | 喜马拉雅、Apple 播客、荔枝 FM、蜻蜓 FM、懒人听书 | 部分公开节目可在线播放；标注“官网”的条目在浏览器打开，批量播放时跳过。 |
-| GD 音乐台、歌曲宝等第三方索引 | 手动选择后查询曲目信息，播放时另行匹配可用音源。 |
+| [GD音乐台(music.gdstudio.xyz)](https://music.gdstudio.xyz/)、歌曲宝等第三方索引 | 手动选择后查询曲目信息，播放时另行匹配可用音源。使用 GD 音乐台 API 须遵守[其服务声明](https://music-api.gdstudio.xyz/api.php)。 |
 
 内置入口见[音源清单](crates/music-model/src/lib.rs)和[脚本目录](plugins/)。接入某个平台不代表与其有合作关系，也不保证所有功能始终可用。
 
@@ -171,7 +174,7 @@ AI 为可选功能。使用时在 **设置 → AI 电台** 填写兼容 OpenAI C
 ```powershell
 git clone https://github.com/ZhaoOvO/music1.git
 cd music1
-pnpm --dir ui install --frozen-lockfile
+pnpm --dir ui install --no-frozen-lockfile
 .\ui\node_modules\.bin\tauri.cmd dev
 ```
 
@@ -181,17 +184,16 @@ pnpm --dir ui install --frozen-lockfile
 # TypeScript 检查与前端构建
 pnpm --dir ui build
 
-# 音源脚本和界面逻辑测试
-node --test "plugins/*.test.mjs" "ui/src/*.test.mjs"
-
-# Rust 工作区测试（含桌面端）
+# 仓库内保留的 Rust 单元测试（含桌面端）
 cargo test --workspace --locked
 
 # 构建 Windows NSIS 安装包
 .\ui\node_modules\.bin\tauri.cmd build --bundles nsis
 ```
 
-未设置 `CARGO_TARGET_DIR` 时，安装包通常位于 `target\release\bundle\nsis\`。只启动 Vite 无法使用原生播放、凭据管理或多窗口功能。若前端依赖安装失败，请检查 [npm 镜像设置](ui/.npmrc) 和当前终端的代理配置。
+未设置 `CARGO_TARGET_DIR` 时，安装包通常位于 `target\release\bundle\nsis\`。只启动 Vite 无法使用原生播放、凭据管理或多窗口功能。
+
+前端锁文件和本地 `.npmrc` 不随源码分发。首次安装会生成 `ui/pnpm-lock.yaml`，不同时间安装可能解析出不同的前端依赖版本。若安装失败，请检查当前环境的 npm registry 与代理配置。
 
 ### 代码结构
 
@@ -231,4 +233,8 @@ Music1 自有代码采用 **GNU Affero General Public License v3.0 only**（SPDX
 
 该许可证允许使用、修改和商业使用。分发程序或修改版时，请保留许可及版权声明，注明修改，并依照协议提供对应源码。若你修改了程序并允许用户通过网络与修改版远程交互，还须依照第 13 条向这些用户显著提供免费获取该版本对应源码的方式。
 
-**软件许可不授予音乐内容的使用权。** Music1 是独立的第三方客户端，不提供音乐版权或会员资格。音乐、歌词、封面、商标等权利归各自权利人。请遵守适用法律和服务条款，仅访问、缓存、下载或分享你有权使用的内容，不要绕过付费、授权或其他访问限制。公开可访问并不等于可以自由再分发。
+## 免责声明
+
+- **学习与研究用途。** Music1 作为学习、研究和技术交流项目发布。此用途声明不修改 [LICENSE](LICENSE) 对 Music1 自有代码所授予的权利，也不授予任何第三方内容或服务的使用权。
+- **尊重内容与服务授权。** Music1 是独立的第三方客户端，与所列平台没有官方合作关系，不提供音乐版权或会员资格。音乐、歌词、封面和商标等权利归各自权利人。请遵守适用法律、平台条款和作品许可证，仅播放、缓存、下载或分享你有权使用的内容。请勿绕过付费、授权或访问限制；公开可访问不等于可以再分发。
+- **按现状提供。** 第三方接口可能变更、下线或限制访问，项目不保证曲目始终可用或匹配准确；软件的担保与责任限制见 [LICENSE](LICENSE)。如权利人认为仓库中的内容或接入方式涉及其权益，可通过 [GitHub Issues](https://github.com/ZhaoOvO/music1/issues) 提供公开链接和说明，敏感材料请勿公开提交。

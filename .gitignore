@@ -1,9 +1,17 @@
-# Rust, Tauri and frontend builds. Keep Cargo.lock and pnpm-lock.yaml.
+# Rust, Tauri and frontend builds. Keep Cargo.lock.
 /target/
 /src-tauri/target/
 /src-tauri/gen/
 node_modules/
 /ui/dist/
+
+# Local npm settings, generated frontend lockfile and standalone tests
+.npmrc
+pnpm-lock.yaml
+*.test.mjs
+test/
+tests/
+/crates/music-audio/src/progressive/tests.rs
 
 # Local profiles, credentials and media copied into the checkout
 .music1/

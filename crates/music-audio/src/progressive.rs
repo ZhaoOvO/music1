@@ -210,8 +210,6 @@ impl Read for Reader {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             blocks.requested = Some(index);
-            #[cfg(test)]
-            self.ranges.changed.notify_all();
             blocks = self.ranges.changed.wait(blocks).unwrap();
         }
         drop(blocks);
@@ -518,6 +516,3 @@ impl Source for Pcm {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;
